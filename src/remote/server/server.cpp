@@ -54,6 +54,7 @@
 #include "../common/isc_proto.h"
 #include "../jrd/constants.h"
 #include "firebird/impl/inf_pub.h"
+#include "../common/classes/auto.h"
 #include "../common/classes/init.h"
 #include "../common/classes/semaphore.h"
 #include "../common/classes/ClumpletWriter.h"
@@ -167,6 +168,19 @@ public:
 		return stopped;
 	}
 
+	int getHashLength(Firebird::CheckStatusWrapper* status) override
+	{
+		getHashData(status, nullptr);
+
+		return -1;
+	}
+
+	void getHashData(Firebird::CheckStatusWrapper* status, void* h) override
+	{
+		ISC_STATUS err[] = {isc_arg_gds, isc_wish_list};
+		status->setErrors2(FB_NELEM(err), err);
+	}
+
 private:
 	rem_port* port;
 	Semaphore sem;
@@ -182,7 +196,7 @@ class CryptKeyCallback : public VersionedIface<ICryptKeyCallbackImpl<CryptKeyCal
 {
 public:
 	explicit CryptKeyCallback(rem_port* prt)
-		: port(prt), networkCallback(prt), keyHolder(NULL), keyCallback(NULL)
+		: port(prt), networkCallback(prt)
 	{ }
 
 	~CryptKeyCallback()
@@ -212,7 +226,7 @@ public:
 
 	void loadClientKey()
 	{
-		if (keyCallback)
+		if (clientKeyChecked)
 			return;
 
 		Reference r(*port);
@@ -244,6 +258,8 @@ public:
 					check(&st);
 			}
 		}
+
+		clientKeyChecked = true;
 	}
 
 	void wakeup(unsigned int length, const void* data)
@@ -256,11 +272,49 @@ public:
 		networkCallback.stop();
 	}
 
+	int getHashLength(Firebird::CheckStatusWrapper* status) override
+	{
+		Reference r(*port);
+		loadClientKey();
+
+		if (keyCallback)
+			return keyCallback->getHashLength(status);
+
+		if (!networkCallback.isStopped())
+		{
+			ISC_STATUS err[] = {isc_arg_gds, isc_wish_list};
+			status->setErrors2(FB_NELEM(err), err);
+
+			return -1;
+		}
+
+		return 0;
+	}
+
+	void getHashData(Firebird::CheckStatusWrapper* status, void* h) override
+	{
+		Reference r(*port);
+		loadClientKey();
+
+		if (keyCallback)
+		{
+			keyCallback->getHashData(status, h);
+			return;
+		}
+
+		if (!networkCallback.isStopped())
+		{
+			ISC_STATUS err[] = {isc_arg_gds, isc_wish_list};
+			status->setErrors2(FB_NELEM(err), err);
+		}
+	}
+
 private:
 	rem_port* port;
 	NetworkCallback networkCallback;
-	IKeyHolderPlugin* keyHolder;
-	ICryptKeyCallback* keyCallback;
+	IKeyHolderPlugin* keyHolder = nullptr;
+	ICryptKeyCallback* keyCallback = nullptr;
+	bool clientKeyChecked = false;
 };
 
 class ServerCallback : public ServerCallbackBase, public GlobalStorage
@@ -429,9 +483,10 @@ void loginSuccess(const string& login, const string& remId)
 	remoteFailedLogins->loginSuccess(remId);
 }
 
+static constexpr unsigned SEGMENT_DATA_SIZE = 254;
 
 template <typename T>
-static void getMultiPartConnectParameter(T& putTo, Firebird::ClumpletReader& id, UCHAR param)
+static void getMultiPartConnectParameter(T& putTo, ClumpletReader& id, UCHAR param)
 {
 	// This array is needed only to make sure that all parts of specific data are present
 	UCHAR checkBytes[256];
@@ -458,9 +513,10 @@ static void getMultiPartConnectParameter(T& putTo, Firebird::ClumpletReader& id,
 				}
 				checkBytes[offset] = 1;
 
-				offset *= 254;
+				offset *= SEGMENT_DATA_SIZE;
 				++specData;
-				putTo.grow(offset + len);
+				if (offset + len > putTo.getCount())
+					putTo.grow(offset + len);
 				memcpy(&putTo[offset], specData, len);
 			}
 		}
@@ -632,7 +688,10 @@ public:
 			}
 
 			// if we asked for more data but received nothing switch to next plugin
-			const bool forceNext = (flags & AUTH_CONTINUE) && (!authPort->port_srv_auth_block->hasDataForPlugin());
+			const bool forceNext = (flags & AUTH_CONTINUE) &&
+				(!authPort->port_srv_auth_block->hasDataForPlugin()) &&
+				(!authPort->port_srv_auth_block->authCompleted());
+
 			HANDSHAKE_DEBUG(fprintf(stderr, "Srv: authenticate: ServerAuth calls plug %s\n",
 				forceNext ? "forced-NEXT" : authItr->name()));
 			int authResult = forceNext ? IAuth::AUTH_CONTINUE :
@@ -660,6 +719,11 @@ public:
 				authItr->next();
 				authServer = NULL;
 				continue;
+
+			case IAuth::AUTH_SUCCESS_WITH_DATA:
+				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: authenticate: success with data\n"));
+				fb_assert(!authPort->port_srv_auth_block->authCompleted());
+				// fall thru
 
 			case IAuth::AUTH_MORE_DATA:
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: authenticate: plugin wants more data\n"));
@@ -714,6 +778,13 @@ public:
 				if (send->p_acpt.p_acpt_type & pflag_compress)
 					authPort->port_flags |= PORT_compressed;
 				memset(&send->p_auth_cont, 0, sizeof send->p_auth_cont);
+
+				if (authResult == IAuth::AUTH_SUCCESS_WITH_DATA)
+				{
+					authPort->port_srv_auth_block->authCompleted(true);
+					HANDSHAKE_DEBUG(fprintf(stderr, "Srv: authenticate: success with data, completed\n"));
+				}
+
 				return false;
 
 			case IAuth::AUTH_FAILED:
@@ -1196,7 +1267,7 @@ static void		release_sql_request(Rsr*);
 static void		release_transaction(Rtr*);
 
 static void		send_error(rem_port* port, PACKET* apacket, ISC_STATUS errcode);
-static void		send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector&);
+static void		send_error(rem_port* port, PACKET* apacket, const Arg::StatusVector&);
 static void		set_server(rem_port*, USHORT);
 static int		shut_server(const int, const int, void*);
 static int		pre_shutdown(const int, const int, void*);
@@ -1352,7 +1423,7 @@ void SRVR_enum_attachments(ULONG& att_cnt, ULONG& dbs_cnt, ULONG& svc_cnt)
 		iface->query(&status, 0, NULL, sizeof(spb_query), spb_query, sizeof(buffer), buffer);
 		const UCHAR* p = buffer;
 
-		if ((!(status.getState() & Firebird::IStatus::STATE_ERRORS)) && *p++ == isc_info_svc_svr_db_info)
+		if ((!(status.getState() & IStatus::STATE_ERRORS)) && *p++ == isc_info_svc_svr_db_info)
 		{
 			while (*p != isc_info_flag_end)
 			{
@@ -1925,7 +1996,7 @@ static bool accept_connection(rem_port* port, P_CNCT* connect, PACKET* send)
 	{
 		if ((protocol->p_cnct_version == PROTOCOL_VERSION10 ||
 			 (protocol->p_cnct_version >= PROTOCOL_VERSION11 &&
-			  protocol->p_cnct_version <= PROTOCOL_VERSION18)) &&
+			  protocol->p_cnct_version <= PROTOCOL_VERSION19)) &&
 			 (protocol->p_cnct_architecture == arch_generic ||
 			  protocol->p_cnct_architecture == ARCHITECTURE) &&
 			protocol->p_cnct_weight >= weight)
@@ -1945,6 +2016,9 @@ static bool accept_connection(rem_port* port, P_CNCT* connect, PACKET* send)
 	send->p_acpd.p_acpt_version = port->port_protocol = version;
 	send->p_acpd.p_acpt_architecture = architecture;
 	send->p_acpd.p_acpt_type = type | (compress ? pflag_compress : 0);
+#ifdef TRUSTED_AUTH
+	send->p_acpd.p_acpt_type |= pflag_win_sspi_nego;
+#endif
 	send->p_acpd.p_acpt_authenticated = 0;
 
 	send->p_acpt.p_acpt_version = port->port_protocol = version;
@@ -1966,7 +2040,7 @@ static bool accept_connection(rem_port* port, P_CNCT* connect, PACKET* send)
 
 	port->port_client_arch = connect->p_cnct_client;
 
-	Firebird::ClumpletReader id(Firebird::ClumpletReader::UnTagged,
+	ClumpletReader id(ClumpletReader::UnTagged,
 								connect->p_cnct_user_id.cstr_address,
 								connect->p_cnct_user_id.cstr_length);
 
@@ -1989,13 +2063,15 @@ static bool accept_connection(rem_port* port, P_CNCT* connect, PACKET* send)
 		{
 			ConnectAuth* cnctAuth = FB_NEW ConnectAuth(port, id);
 			port->port_srv_auth = cnctAuth;
-			if (port->port_srv_auth->authenticate(send, ServerAuth::AUTH_COND_ACCEPT))
+
+			if (cnctAuth->authenticate(send, ServerAuth::AUTH_COND_ACCEPT))
 			{
-				delete port->port_srv_auth;
+				delete cnctAuth;
 				port->port_srv_auth = NULL;
 			}
+			else
+				cnctAuth->useResponse = true;
 
-			cnctAuth->useResponse = true;
 			return true;
 		}
 
@@ -2103,7 +2179,7 @@ static bool accept_connection(rem_port* port, P_CNCT* connect, PACKET* send)
 	if (!accepted)
 	{
 		HANDSHAKE_DEBUG(fprintf(stderr, "!accepted, sending reject\n"));
-		if (status.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status.getState() & IStatus::STATE_ERRORS)
 		{
 			switch (status.getErrors()[1])
 			{
@@ -2496,13 +2572,13 @@ void DatabaseAuth::accept(PACKET* send, Auth::WriterImplementation* authBlock)
 	fb_assert(authPort->port_server_crypt_callback);
 	provider->setDbCryptCallback(&status_vector, authPort->port_server_crypt_callback->getInterface());
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		ServAttachment iface(operation == op_attach ?
 			provider->attachDatabase(&status_vector, dbName.c_str(), dl, dpb) :
 			provider->createDatabase(&status_vector, dbName.c_str(), dl, dpb));
 
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 		{
 			Rdb* rdb = FB_NEW Rdb;
 
@@ -2563,7 +2639,7 @@ static void aux_request( rem_port* port, /*P_REQ* request,*/ PACKET* send)
 		port->send_response(send, rdb->rdb_id, send->p_resp.p_resp_data.cstr_length,
 							&status_vector, false);
 
-		if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status_vector.getState() & IStatus::STATE_ERRORS)
 		{
 			return;
 		}
@@ -2763,7 +2839,7 @@ static USHORT check_statement_type( Rsr* statement)
 
 	statement->rsr_iface->getInfo(&local_status, sizeof(sql_info), sql_info, sizeof(buffer), buffer);
 
-	if (!(local_status.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(local_status.getState() & IStatus::STATE_ERRORS))
 	{
 		for (ClumpletReader p(ClumpletReader::InfoResponse, buffer, sizeof(buffer)); !p.isEof(); p.moveNext())
 		{
@@ -2823,7 +2899,7 @@ ISC_STATUS rem_port::compile(P_CMPL* compileL, PACKET* sendL)
 
 	ServRequest iface(rdb->rdb_iface->compileRequest(&status_vector, blr_length, blr));
 
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		return this->send_response(sendL, 0, 0, &status_vector, false);
 
 	// Parse the request to find the messages
@@ -3083,7 +3159,7 @@ void rem_port::drop_database(P_RLSE* /*release*/, PACKET* sendL)
 
 	rdb->rdb_iface->dropDatabase(&status_vector);
 
-	if ((status_vector.getState() & Firebird::IStatus::STATE_ERRORS) &&
+	if ((status_vector.getState() & IStatus::STATE_ERRORS) &&
 		(status_vector.getErrors()[1] != isc_drdb_completed_with_errs))
 	{
 		this->send_response(sendL, 0, 0, &status_vector, false);
@@ -3142,7 +3218,7 @@ ISC_STATUS rem_port::end_blob(P_OP operation, P_RLSE * release, PACKET* sendL)
 	else
 		blob->rbl_iface->cancel(&status_vector);
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		blob->rbl_iface = NULL;
 		release_blob(blob);
@@ -3173,7 +3249,7 @@ ISC_STATUS rem_port::end_database(P_RLSE* /*release*/, PACKET* sendL)
 
 	rdb->rdb_iface->detach(&status_vector);
 
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		return this->send_response(sendL, 0, 0, &status_vector, false);
 
 	port_flags |= PORT_detached;
@@ -3227,7 +3303,7 @@ ISC_STATUS rem_port::end_request(P_RLSE * release, PACKET* sendL)
 
 	requestL->rrq_iface->free(&status_vector);
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		requestL->rrq_iface = NULL;
 		release_request(requestL);
@@ -3265,7 +3341,7 @@ ISC_STATUS rem_port::end_statement(P_SQLFREE* free_stmt, PACKET* sendL)
 		else if (statement->rsr_cursor)
 		{
 			statement->rsr_cursor->close(&status_vector);
-			if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+			if (status_vector.getState() & IStatus::STATE_ERRORS)
 			{
 				return this->send_response(sendL, 0, 0, &status_vector, true);
 			}
@@ -3288,7 +3364,7 @@ ISC_STATUS rem_port::end_statement(P_SQLFREE* free_stmt, PACKET* sendL)
 		if (statement->rsr_iface)
 		{
 			statement->rsr_iface->free(&status_vector);
-			if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+			if (status_vector.getState() & IStatus::STATE_ERRORS)
 			{
 				return this->send_response(sendL, 0, 0, &status_vector, true);
 			}
@@ -3352,12 +3428,12 @@ ISC_STATUS rem_port::end_transaction(P_OP operation, P_RLSE * release, PACKET* s
 
 	case op_prepare:
 		transaction->rtr_iface->prepare(&status_vector, 0, NULL);
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 			transaction->rtr_limbo = true;
 		break;
 	}
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		if (operation == op_commit || operation == op_rollback)
 		{
@@ -3464,13 +3540,18 @@ ISC_STATUS rem_port::execute_immediate(P_OP op, P_SQLST * exnow, PACKET* sendL)
 	{
 		this->port_statement->rsr_format = this->port_statement->rsr_select_format;
 
+		if (out_msg && exnow->p_sqlst_inline_blob_size)
+		{
+			sendInlineBlobs(sendL, transaction, out_msg, port_statement->rsr_select_format,
+				exnow->p_sqlst_inline_blob_size);
+		}
 		sendL->p_operation = op_sql_response;
 		sendL->p_sqldata.p_sqldata_messages =
-			((status_vector.getState() & Firebird::IStatus::STATE_ERRORS) || !out_msg) ? 0 : 1;
+			((status_vector.getState() & IStatus::STATE_ERRORS) || !out_msg) ? 0 : 1;
 		this->send_partial(sendL);
 	}
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		if (transaction && !newTra)
 		{
@@ -3560,7 +3641,7 @@ void rem_port::batch_create(P_BATCH_CREATE* batch, PACKET* sendL)
 
 	statement->rsr_batch_size = 0;
 	statement->rsr_batch_stream.blobRemaining = 0;
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		if (msgBuffer.metadata)
 		{
@@ -3887,7 +3968,7 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 											 (out_blr_length ? oMsgBuffer.metadata : DELAYED_OUT_FORMAT),
 											 cursorFlags);
 
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 		{
 			transaction->rtr_cursors.add(statement);
 			statement->rsr_delayed_format = !out_blr_length;
@@ -3899,18 +3980,25 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 			iMsgBuffer.metadata, iMsgBuffer.buffer, oMsgBuffer.metadata, oMsgBuffer.buffer);
 	}
 
+	statement->rsr_inline_blob_size = sqldata->p_sqldata_inline_blob_size;
+
 	if (op == op_execute2)
 	{
 		this->port_statement->rsr_format = this->port_statement->rsr_select_format;
 
+		if (out_msg && statement->rsr_inline_blob_size)
+		{
+			sendInlineBlobs(sendL, transaction, out_msg, port_statement->rsr_select_format,
+				statement->rsr_inline_blob_size);
+		}
 		sendL->p_operation = op_sql_response;
 		sendL->p_sqldata.p_sqldata_messages =
-			((status_vector.getState() & Firebird::IStatus::STATE_ERRORS) || !out_msg) ? 0 : 1;
+			((status_vector.getState() & IStatus::STATE_ERRORS) || !out_msg) ? 0 : 1;
 
 		this->send_partial(sendL);
 	}
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		if (transaction && !newTra)
 		{
@@ -4063,7 +4151,7 @@ ISC_STATUS rem_port::fetch(P_SQLDATA * sqldata, PACKET* sendL, bool scroll)
 			const auto message = statement->rsr_buffer;
 			const int rc = cursor->fetchRelative(&status_vector, adjustment, message->msg_buffer);
 
-			if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+			if (status_vector.getState() & IStatus::STATE_ERRORS)
 				return this->send_response(sendL, 0, 0, &status_vector, false);
 
 			// Re-positioning should never fail
@@ -4184,7 +4272,7 @@ ISC_STATUS rem_port::fetch(P_SQLDATA * sqldata, PACKET* sendL, bool scroll)
 
 			statement->rsr_flags.set(Rsr::FETCHED);
 
-			if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+			if (status_vector.getState() & IStatus::STATE_ERRORS)
 				return this->send_response(sendL, 0, 0, &status_vector, false);
 
 			success = (rc == IStatus::RESULT_OK);
@@ -4199,6 +4287,15 @@ ISC_STATUS rem_port::fetch(P_SQLDATA * sqldata, PACKET* sendL, bool scroll)
 			// Take a message from the outqoing queue
 			fb_assert(statement->rsr_msgs_waiting >= 1);
 			statement->rsr_msgs_waiting--;
+		}
+
+		// send blob data inline
+		if (statement->haveBlobs() && statement->rsr_inline_blob_size)
+		{
+			AutoSaveRestore op(&sendL->p_operation);
+
+			sendInlineBlobs(sendL, statement->rsr_rtr, message->msg_buffer,
+				statement->rsr_select_format, statement->rsr_inline_blob_size);
 		}
 
 		// There's a buffer waiting -- send it
@@ -4276,7 +4373,7 @@ ISC_STATUS rem_port::fetch(P_SQLDATA * sqldata, PACKET* sendL, bool scroll)
 				fb_assert(false);
 		}
 
-		if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status_vector.getState() & IStatus::STATE_ERRORS)
 		{
 			// If already have an error queued, don't overwrite it
 			if (!statement->rsr_flags.test(Rsr::STREAM_ERR))
@@ -4328,7 +4425,7 @@ static bool get_next_msg_no(Rrq* request, USHORT incarnation, USHORT * msg_numbe
 	request->rrq_iface->getInfo(&status_vector, incarnation,
 		sizeof(request_info), request_info, sizeof(info_buffer), info_buffer);
 
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		return false;
 
 	bool result = false;
@@ -4480,7 +4577,7 @@ ISC_STATUS rem_port::get_slice(P_SLC * stuff, PACKET* sendL)
 		stuff->p_slc_parameters.cstr_address, stuff->p_slc_length, slice);
 
 	ISC_STATUS status;
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		status = this->send_response(sendL, 0, 0, &status_vector, false);
 	else
 	{
@@ -4526,7 +4623,6 @@ void rem_port::info(P_OP op, P_INFO* stuff, PACKET* sendL)
 	// Make sure there is a suitable temporary blob buffer
 	Array<UCHAR> buf;
 	UCHAR* const buffer = buffer_length ? buf.getBuffer(buffer_length) : NULL;
-	memset(buffer, 0, buffer_length);
 
 	HalfStaticArray<UCHAR, 1024> info;
 	UCHAR* info_buffer = NULL;
@@ -4573,7 +4669,7 @@ void rem_port::info(P_OP op, P_INFO* stuff, PACKET* sendL)
 			buffer_length, //sizeof(temp)
 			temp_buffer); //temp
 
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 		{
 			string version;
 			versionInfo(version);
@@ -4754,20 +4850,20 @@ ISC_STATUS rem_port::open_blob(P_OP op, P_BLOB* stuff, PACKET* sendL)
 			&sendL->p_resp.p_resp_blob_id, bpb_length, bpb));
 
 	USHORT object = 0;
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
-		Rbl* blob = FB_NEW Rbl;
+		Rbl* blob = FB_NEW Rbl(BLOB_LENGTH);
 #ifdef DEBUG_REMOTE_MEMORY
 		printf("open_blob(server)         allocate blob    %x\n", blob);
 #endif
+		blob->rbl_blob_id = stuff->p_blob_id;
 		blob->rbl_iface = iface;
 		blob->rbl_rdb = rdb;
 		if (blob->rbl_id = this->get_id(blob))
 		{
 			object = blob->rbl_id;
 			blob->rbl_rtr = transaction;
-			blob->rbl_next = transaction->rtr_blobs;
-			transaction->rtr_blobs = blob;
+			transaction->rtr_blobs.add(blob);
 		}
 		else
 		{
@@ -4801,7 +4897,7 @@ ISC_STATUS rem_port::prepare(P_PREP * stuff, PACKET* sendL)
 
 	transaction->rtr_iface->prepare(&status_vector,
 		stuff->p_prep_data.cstr_length, stuff->p_prep_data.cstr_address);
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		transaction->rtr_limbo = true;
 	}
@@ -4852,7 +4948,7 @@ ISC_STATUS rem_port::prepare_statement(P_SQLST * prepareL, PACKET* sendL)
 	if (statement->rsr_iface)
 	{
 		statement->rsr_iface->free(&status_vector);
-		if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status_vector.getState() & IStatus::STATE_ERRORS)
 			return this->send_response(sendL, 0, 0, &status_vector, false);
 	}
 
@@ -4868,13 +4964,13 @@ ISC_STATUS rem_port::prepare_statement(P_SQLST * prepareL, PACKET* sendL)
 		iface, prepareL->p_sqlst_SQL_str.cstr_length,
 		reinterpret_cast<const char*>(prepareL->p_sqlst_SQL_str.cstr_address),
 		prepareL->p_sqlst_SQL_dialect, flags);
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		return this->send_response(sendL, 0, 0, &status_vector, false);
 
 	LocalStatus ls2;
 	CheckStatusWrapper s2(&ls2);
 	statement->rsr_iface->getInfo(&s2, infoLength, info, prepareL->p_sqlst_buffer_length, buffer);
-	if (s2.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (s2.getState() & IStatus::STATE_ERRORS)
 		return this->send_response(sendL, 0, 0, &s2, false);
 
 	REMOTE_reset_statement(statement);
@@ -5391,7 +5487,7 @@ ISC_STATUS rem_port::put_segment(P_OP op, P_SGMT * segment, PACKET* sendL)
 		length += *p++ << 8;
 		blob->rbl_iface->putSegment(&status_vector, length, p);
 
-		if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status_vector.getState() & IStatus::STATE_ERRORS)
 			return this->send_response(sendL, 0, 0, &status_vector, false);
 		p += length;
 	}
@@ -5523,7 +5619,7 @@ ISC_STATUS rem_port::receive_after_start(P_DATA* data, PACKET* sendL, IStatus* s
 	response->p_resp_data.cstr_length = 0;
 
 	if (!sendL->p_resp.p_resp_status_vector)
-		sendL->p_resp.p_resp_status_vector = FB_NEW_POOL(*getDefaultMemoryPool()) Firebird::DynamicStatusVector();
+		sendL->p_resp.p_resp_status_vector = FB_NEW_POOL(*getDefaultMemoryPool()) DynamicStatusVector();
 
 	sendL->p_resp.p_resp_status_vector->load(status_vector);
 
@@ -5613,7 +5709,7 @@ ISC_STATUS rem_port::receive_msg(P_DATA * data, PACKET* sendL)
 			requestL->rrq_iface->receive(&status_vector, level,
 				msg_number, format->fmt_length, message->msg_buffer);
 
-			if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+			if (status_vector.getState() & IStatus::STATE_ERRORS)
 				return this->send_response(sendL, 0, 0, &status_vector, false);
 
 			message->msg_address = message->msg_buffer;
@@ -5694,7 +5790,7 @@ ISC_STATUS rem_port::receive_msg(P_DATA * data, PACKET* sendL)
 
 		// Did we have an error?  If so, save it for later delivery
 
-		if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+		if (status_vector.getState() & IStatus::STATE_ERRORS)
 		{
 			// If already have an error queued, don't overwrite it
 
@@ -5729,14 +5825,7 @@ static void release_blob(Rbl* blob)
 
 	rdb->rdb_port->releaseObject(blob->rbl_id);
 
-	for (Rbl** p = &transaction->rtr_blobs; *p; p = &(*p)->rbl_next)
-	{
-		if (*p == blob)
-		{
-			*p = blob->rbl_next;
-			break;
-		}
-	}
+	transaction->rtr_blobs.remove(blob);
 
 #ifdef DEBUG_REMOTE_MEMORY
 	printf("release_blob(server)      free blob        %x\n", blob);
@@ -5882,8 +5971,8 @@ static void release_transaction( Rtr* transaction)
 	Rdb* rdb = transaction->rtr_rdb;
 	rdb->rdb_port->releaseObject(transaction->rtr_id);
 
-	while (transaction->rtr_blobs)
-		release_blob(transaction->rtr_blobs);
+	while (Rbl* blob = transaction->rtr_blobs.getFirst())
+		release_blob(blob);
 
 	while (transaction->rtr_cursors.hasData())
 	{
@@ -5938,6 +6027,143 @@ ISC_STATUS rem_port::seek_blob(P_SEEK* seek, PACKET* sendL)
 }
 
 
+void rem_port::sendInlineBlobs(PACKET* sendL, Rtr* rtr, UCHAR* message,
+	const rem_fmt* format, ULONG maxSize)
+{
+	if (port_protocol < PROTOCOL_INLINE_BLOB || port_type == XNET)
+		return;
+
+	fb_assert(format && message);
+
+	if (!format || !format->haveBlobs() || !message)
+		return;
+
+	sendL->p_operation = op_inline_blob;
+
+	const auto& descs = format->fmt_desc;
+	for (unsigned ind : format->fmt_blob_idx)
+	{
+		const auto offs = (ULONG) (U_IPTR) descs[ind].dsc_address;
+		const auto blobId = (ISC_QUAD*) (message + offs);
+		if (*blobId == NULL_BLOB)
+			continue;
+
+		if (!sendInlineBlob(sendL, rtr, *blobId, maxSize))
+			break;
+	}
+}
+
+
+bool rem_port::sendInlineBlob(PACKET* sendL, Rtr* rtr, SQUAD blobId, ULONG maxSize)
+{
+	P_INLINE_BLOB* p_blob = &sendL->p_inline_blob;
+
+	p_blob->p_tran_id = rtr->rtr_id;
+	p_blob->p_blob_id = blobId;
+
+	LocalStatus ls;
+	CheckStatusWrapper status(&ls);
+
+	ServAttachment att = port_context->rdb_iface;
+
+	// openBlob() returns an IBlob with a reference count set to 1, no need to increment it.
+	ServBlob blob(REF_NO_INCR, att->openBlob(&status, rtr->rtr_iface, &blobId, 0, nullptr));
+	if (status.getState() & IStatus::STATE_ERRORS)
+		return false;
+
+	// ask blob info
+	const UCHAR items[] = {
+		isc_info_blob_num_segments,
+		isc_info_blob_max_segment,
+		isc_info_blob_total_length,
+		isc_info_blob_type,
+		isc_info_end
+	};
+
+	UCHAR info[64];
+
+	blob->getInfo(&status, sizeof(items), items, sizeof(info), info);
+	if (status.getState() & IStatus::STATE_ERRORS)
+		return false;
+
+	bool	segmented;
+	ULONG	num_segments;
+	ULONG	max_segment;
+	ULONG	total_length;
+
+	ClumpletReader p(ClumpletReader::InfoResponse, info, sizeof(info));
+	for (; !p.isEof(); p.moveNext())
+	{
+		switch (p.getClumpTag())
+		{
+		case isc_info_blob_num_segments:
+			num_segments = p.getInt();
+			break;
+		case isc_info_blob_max_segment:
+			max_segment = p.getInt();
+			break;
+		case isc_info_blob_total_length:
+			total_length = p.getInt();
+			break;
+		case isc_info_blob_type:
+			segmented = (p.getInt() == 0);
+			break;
+		case isc_info_end:
+			p_blob->p_blob_info.cstr_length = p.getCurOffset() + 1;
+			break;
+		default:
+			fb_assert(false);
+			break;
+		}
+	}
+
+	RemBlobBuffer buff(getPool());
+
+	if (total_length)
+	{
+		if (!segmented)
+			num_segments = (total_length + max_segment - 1) / max_segment;
+
+		const ULONG dataLen = total_length + num_segments * 2;
+
+		fb_assert(maxSize <= MAX_INLINE_BLOB_SIZE);
+		if (maxSize > MAX_INLINE_BLOB_SIZE)
+			maxSize = MAX_INLINE_BLOB_SIZE;
+
+		if (dataLen > maxSize)
+			return true;
+
+		UCHAR* ptr = buff.getBuffer(dataLen);
+		const UCHAR* const end = ptr + dataLen;
+
+		for (; num_segments; num_segments--)
+		{
+			const unsigned inLen = MIN(end - ptr, max_segment);
+			unsigned outLen;
+
+			const int res = blob->getSegment(&status, inLen, ptr + 2, &outLen);
+			if (res == IStatus::RESULT_ERROR)
+				return false;
+
+			ptr[0] = (UCHAR) outLen;
+			ptr[1] = (UCHAR) (outLen >> 8);
+
+			ptr += 2 + outLen;
+		}
+		fb_assert(ptr == end);
+	}
+
+	blob->close(&status);
+	blob.clear();
+
+	p_blob->p_blob_info.cstr_address = info;
+	p_blob->p_blob_data = &buff;
+
+	this->send_partial(sendL);
+	return true;
+}
+
+
 ISC_STATUS rem_port::send_msg(P_DATA * data, PACKET* sendL)
 {
 /**************************************
@@ -5975,7 +6201,7 @@ ISC_STATUS rem_port::send_msg(P_DATA * data, PACKET* sendL)
 }
 
 
-ISC_STATUS rem_port::send_response(PACKET* p, OBJCT obj, ULONG length, const Firebird::IStatus* status, bool defer_flag)
+ISC_STATUS rem_port::send_response(PACKET* p, OBJCT obj, ULONG length, const IStatus* status, bool defer_flag)
 {
 	StaticStatusVector tmp;
 	tmp.mergeStatus(status);
@@ -6004,7 +6230,7 @@ ISC_STATUS rem_port::send_response(	PACKET*	sendL,
 
 	// Start by translating the status vector into "generic" form
 
-	Firebird::StaticStatusVector new_vector;
+	StaticStatusVector new_vector;
 	const ISC_STATUS* old_vector = status_vector;
 	const ISC_STATUS exit_code = old_vector[1];
 
@@ -6083,7 +6309,7 @@ ISC_STATUS rem_port::send_response(	PACKET*	sendL,
 	// of the response packet may contain valid data.  Don't trash them.
 
 	if (!response->p_resp_status_vector)
-		response->p_resp_status_vector = FB_NEW_POOL(*getDefaultMemoryPool()) Firebird::DynamicStatusVector();
+		response->p_resp_status_vector = FB_NEW_POOL(*getDefaultMemoryPool()) DynamicStatusVector();
 
 	response->p_resp_status_vector->save(new_vector.begin());
 
@@ -6122,7 +6348,7 @@ static void send_error(rem_port* port, PACKET* apacket, ISC_STATUS errcode)
 }
 
 // Maybe this can be a member of rem_port?
-static void send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector& err)
+static void send_error(rem_port* port, PACKET* apacket, const Arg::StatusVector& err)
 {
 	LocalStatus ls;
 	CheckStatusWrapper status_vector(&ls);
@@ -6215,13 +6441,13 @@ ISC_STATUS rem_port::service_attach(const char* service_name,
 	fb_assert(port_server_crypt_callback);
 	provider->setDbCryptCallback(&status_vector, port_server_crypt_callback->getInterface());
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		dumpAuthBlock("rem_port::service_attach()", spb, isc_spb_auth_block);
 		ServService iface(provider->attachServiceManager(&status_vector, service_name,
 			(ULONG) spb->getBufferLength(), spb->getBuffer()));
 
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 		{
 			Rdb* rdb = FB_NEW Rdb;
 
@@ -6264,7 +6490,7 @@ ISC_STATUS rem_port::service_end(P_RLSE* /*release*/, PACKET* sendL)
 		RefMutexGuard portGuard(*port_cancel_sync, FB_FUNCTION);
 		rdb->rdb_svc->svc_iface->detach(&status_vector);
 
-		if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+		if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 		{
 			port_flags |= PORT_detached;
 			rdb->rdb_svc->svc_iface = NULL;
@@ -6532,7 +6758,7 @@ ISC_STATUS rem_port::start(P_OP operation, P_DATA * data, PACKET* sendL)
 
 	requestL->rrq_iface->start(&status_vector, transaction->rtr_iface, data->p_data_incarnation);
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		requestL->rrq_rtr = transaction;
 		if (operation == op_start_and_receive)
@@ -6579,7 +6805,7 @@ ISC_STATUS rem_port::start_and_send(P_OP operation, P_DATA* data, PACKET* sendL)
 		transaction->rtr_iface, data->p_data_incarnation,
 		number, format->fmt_length, message->msg_address);
 
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		requestL->rrq_rtr = transaction;
 		if (operation == op_start_send_and_receive)
@@ -6616,7 +6842,7 @@ ISC_STATUS rem_port::start_transaction(P_OP operation, P_STTR * stuff, PACKET* s
 			stuff->p_sttr_tpb.cstr_length, stuff->p_sttr_tpb.cstr_address));
 
 	OBJCT object = 0;
-	if (!(status_vector.getState() & Firebird::IStatus::STATE_ERRORS))
+	if (!(status_vector.getState() & IStatus::STATE_ERRORS))
 	{
 		Rtr* transaction = make_transaction(rdb, iface);
 		if (transaction)
@@ -6924,11 +7150,14 @@ SSHORT rem_port::asyncReceive(PACKET* asyncPacket, const UCHAR* buffer, SSHORT d
 			port_async->abort_aux_connection();
 		break;
 	case op_crypt_key_callback:
-		port_server_crypt_callback->wakeup(asyncPacket->p_cc.p_cc_data.cstr_length,
-			asyncPacket->p_cc.p_cc_data.cstr_address);
+		if (port_server_crypt_callback)
+		{
+			port_server_crypt_callback->wakeup(asyncPacket->p_cc.p_cc_data.cstr_length,
+				asyncPacket->p_cc.p_cc_data.cstr_address);
+		}
 		break;
 	case op_partial:
-		if (original_op == op_crypt_key_callback)
+		if (port_server_crypt_callback && original_op == op_crypt_key_callback)
 			port_server_crypt_callback->wakeup(0, NULL);
 		break;
 	default:
@@ -6974,7 +7203,7 @@ ISC_STATUS rem_port::transact_request(P_TRRQ* trrq, PACKET* sendL)
 	rdb->rdb_iface->transactRequest(&status_vector, transaction->rtr_iface,
 		blr_length, blr, in_msg_length, in_msg, out_msg_length, out_msg);
 
-	if (status_vector.getState() & Firebird::IStatus::STATE_ERRORS)
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
 		return this->send_response(sendL, 0, 0, &status_vector, false);
 
 	P_DATA* data = &sendL->p_data;
@@ -7230,12 +7459,12 @@ bool SrvAuthBlock::authCompleted(bool flag)
 	return flComplete;
 }
 
-void SrvAuthBlock::setLogin(const Firebird::string& user)
+void SrvAuthBlock::setLogin(const string& user)
 {
 	userName = user;
 }
 
-void SrvAuthBlock::load(Firebird::ClumpletReader& id)
+void SrvAuthBlock::load(ClumpletReader& id)
 {
 	if (id.find(CNCT_login))
 	{
@@ -7270,12 +7499,12 @@ const char* SrvAuthBlock::getPluginName()
 	return pluginName.nullStr();
 }
 
-void SrvAuthBlock::setPluginName(const Firebird::string& name)
+void SrvAuthBlock::setPluginName(const string& name)
 {
 	pluginName = name.ToPathName();
 }
 
-void SrvAuthBlock::setPluginList(const Firebird::string& list)
+void SrvAuthBlock::setPluginList(const string& list)
 {
 	if (firstTime)
 	{
@@ -7287,7 +7516,7 @@ void SrvAuthBlock::setPluginList(const Firebird::string& list)
 	}
 }
 
-void SrvAuthBlock::setDataForPlugin(const Firebird::UCharBuffer& data)
+void SrvAuthBlock::setDataForPlugin(const UCharBuffer& data)
 {
 	dataForPlugin.assign(data.begin(), data.getCount());
 }

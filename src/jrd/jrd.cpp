@@ -486,7 +486,7 @@ namespace
 	struct AttShutParams
 	{
 		Semaphore thdStartedSem, startCallCompleteSem;
-		Thread::Handle thrHandle;
+		Thread thread;
 		AttachmentsRefHolder* attachments;
 	};
 
@@ -753,9 +753,19 @@ namespace
 	class DefaultCallback : public AutoIface<ICryptKeyCallbackImpl<DefaultCallback, CheckStatusWrapper> >
 	{
 	public:
-		unsigned int callback(unsigned int, const void*, unsigned int, void*)
+		unsigned int callback(unsigned int, const void*, unsigned int, void*) override
 		{
 			return 0;
+		}
+
+		int getHashLength(Firebird::CheckStatusWrapper* status) override
+		{
+			return 0;
+		}
+
+		void getHashData(Firebird::CheckStatusWrapper* status, void* h) override
+		{
+			fb_assert(false);
 		}
 	};
 
@@ -1128,7 +1138,7 @@ namespace Jrd
 			memset(this, 0, reinterpret_cast<char*>(&this->dpb_user_name) - reinterpret_cast<char*>(this));
 		}
 
-		void get(const UCHAR*, USHORT, bool&);
+		void get(const UCHAR*, FB_SIZE_T, bool&);
 
 		void setBuffers(RefPtr<const Config> config)
 		{
@@ -1873,6 +1883,12 @@ JAttachment* JProvider::internalAttach(CheckStatusWrapper* user_status, const ch
 				INI_init(tdbb);
 				PAG_header(tdbb, true);
 				dbb->dbb_crypto_manager->attach(tdbb, attachment);
+			}
+
+			if (dbb->isRestoring())
+			{
+				if (!options.dpb_gbak_attach && !options.dpb_map_attach && !options.dpb_worker_attach)
+					ERR_post(Arg::Gds(isc_no_user_att_while_restore));
 			}
 
 			// Basic DBB initialization complete
@@ -3042,6 +3058,8 @@ JAttachment* JProvider::createDatabase(CheckStatusWrapper* user_status, const ch
 
 			// Initialize the global objects
 			dbb->initGlobalObjects();
+			if (attachment->isGbak())
+				dbb->setRestoring(true);
 
 			// Initialize locks
 			LCK_init(tdbb, LCK_OWNER_database);
@@ -3101,7 +3119,7 @@ JAttachment* JProvider::createDatabase(CheckStatusWrapper* user_status, const ch
 			INI_format(tdbb, options.dpb_set_db_charset);
 
 			// If we have not allocated first TIP page, do it now.
-			if (!dbb->dbb_t_pages || !dbb->dbb_t_pages->count())
+			if (!dbb->getKnownPagesCount(pag_transactions))
 				TRA_extend_tip(tdbb, 0);
 
 			// There is no point to move database online at database creation since it is online by default.
@@ -3176,7 +3194,7 @@ JAttachment* JProvider::createDatabase(CheckStatusWrapper* user_status, const ch
 						options.dpb_session_tz.c_str(), options.dpb_session_tz.length());
 			}
 
-			CCH_flush(tdbb, FLUSH_FINI, 0);
+			CCH_flush(tdbb, FLUSH_ALL, 0);
 
 			if (!options.dpb_set_force_write)
 				PAG_set_force_write(tdbb, true);
@@ -4645,13 +4663,13 @@ void JProvider::shutdown(CheckStatusWrapper* status, unsigned int timeout, const
 			{
 				Semaphore shutdown_semaphore;
 
-				Thread::Handle h;
-				Thread::start(shutdown_thread, &shutdown_semaphore, THREAD_medium, &h);
+				Thread shutThd;
+				Thread::start(shutdown_thread, &shutdown_semaphore, THREAD_medium, &shutThd);
 
 				if (!shutdown_semaphore.tryEnter(0, timeout))
 					waitForShutdown(shutdown_semaphore);
 
-				Thread::waitForCompletion(h);
+				shutThd.waitForCompletion();
 			}
 			else
 			{
@@ -5275,6 +5293,28 @@ IReplicator* JAttachment::createReplicator(CheckStatusWrapper* user_status)
 
 	successful_completion(user_status);
 	return jr;
+}
+
+unsigned JAttachment::getMaxBlobCacheSize(CheckStatusWrapper* status)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
+	return 0;
+}
+
+void JAttachment::setMaxBlobCacheSize(CheckStatusWrapper* status, unsigned size)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
+}
+
+unsigned JAttachment::getMaxInlineBlobSize(CheckStatusWrapper* status)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
+	return 0;
+}
+
+void JAttachment::setMaxInlineBlobSize(CheckStatusWrapper* status, unsigned size)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
 }
 
 
@@ -6039,7 +6079,6 @@ JBatch* JStatement::createBatch(Firebird::CheckStatusWrapper* status, Firebird::
 			batch = FB_NEW JBatch(dsqlBatch, this, inMetadata);
 			batch->addRef();
 			dsqlBatch->setInterfacePtr(batch);
-			tdbb->getAttachment()->registerBatch(batch);
 		}
 		catch (const Exception& ex)
 		{
@@ -6057,6 +6096,17 @@ JBatch* JStatement::createBatch(Firebird::CheckStatusWrapper* status, Firebird::
 
 	successful_completion(status);
 	return batch;
+}
+
+unsigned JStatement::getMaxInlineBlobSize(CheckStatusWrapper* status)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
+	return 0;
+}
+
+void JStatement::setMaxInlineBlobSize(CheckStatusWrapper* status, unsigned size)
+{
+	status->setErrors(Arg::Gds(isc_wish_list).value());
 }
 
 
@@ -6115,9 +6165,6 @@ void JBatch::freeEngineData(Firebird::CheckStatusWrapper* user_status)
 
 		try
 		{
-			Attachment* att = getAttachment()->getHandle();
-			if (att)
-				att->deregisterBatch(this);
 			delete batch;
 			batch = nullptr;
 		}
@@ -6704,7 +6751,7 @@ static void check_database(thread_db* tdbb, bool async)
 	}
 
 	if ((attachment->att_flags & ATT_shutdown) &&
-		(attachment->att_purge_tid != Thread::getId()) ||
+		(attachment->att_purge_tid != Thread::getCurrentThreadId()) ||
 		((dbb->dbb_ast_flags & DBB_shutdown) &&
 			((dbb->dbb_ast_flags & DBB_shutdown_full) || !attachment->locksmith(tdbb, ACCESS_SHUTDOWN_DATABASE))))
 	{
@@ -6855,7 +6902,7 @@ namespace
 	}
 } // anonymous
 
-void DatabaseOptions::get(const UCHAR* dpb, USHORT dpb_length, bool& invalid_client_SQL_dialect)
+void DatabaseOptions::get(const UCHAR* dpb, FB_SIZE_T dpb_length, bool& invalid_client_SQL_dialect)
 {
 /**************************************
  *
@@ -7691,6 +7738,8 @@ void release_attachment(thread_db* tdbb, Jrd::Attachment* attachment, XThreadEns
 	if (attachment->att_event_session)
 		dbb->eventManager()->deleteSession(attachment->att_event_session);
 
+	attachment->releaseBatches();
+
     // CMP_release() changes att_requests.
 	while (attachment->att_requests.hasData())
 		CMP_release(tdbb, attachment->att_requests.back());
@@ -7727,14 +7776,22 @@ void release_attachment(thread_db* tdbb, Jrd::Attachment* attachment, XThreadEns
 
 	Sync sync(&dbb->dbb_sync, "jrd.cpp: release_attachment");
 
+	// dummy mutex is used to avoid races with crypto thread
+	XThreadMutex dummy_mutex;
+	XThreadEnsureUnlock dummyGuard(dummy_mutex, FB_FUNCTION);
+
 	// avoid races with special threads
 	// take into an account lock earlier taken in DROP DATABASE
 	XThreadEnsureUnlock threadGuard(dbb->dbb_thread_mutex, FB_FUNCTION);
 	XThreadEnsureUnlock* activeThreadGuard = dropGuard;
 	if (!activeThreadGuard)
 	{
-		threadGuard.enter();
-		activeThreadGuard = &threadGuard;
+		if (dbb->dbb_crypto_manager && dbb->dbb_crypto_manager->isCryptThreadCurrent())
+			activeThreadGuard = &dummyGuard;
+		else
+			activeThreadGuard = &threadGuard;
+
+		activeThreadGuard->enter();
 	}
 
 	sync.lock(SYNC_EXCLUSIVE);
@@ -7786,6 +7843,9 @@ void release_attachment(thread_db* tdbb, Jrd::Attachment* attachment, XThreadEns
 	// restore database lock if needed
 	if (!other)
 		sync.lock(SYNC_EXCLUSIVE);
+
+	if (attachment->att_flags & ATT_creator)
+		dbb->setRestoring(false);
 
 	// remove the attachment block from the dbb linked list
 	for (Jrd::Attachment** ptr = &dbb->dbb_attachments; *ptr; ptr = &(*ptr)->att_next)
@@ -8239,7 +8299,7 @@ static void purge_attachment(thread_db* tdbb, StableAttachmentPart* sAtt, unsign
 
 	Jrd::Attachment* attachment = sAtt->getHandle();
 
-	if (attachment && attachment->att_purge_tid == Thread::getId())
+	if (attachment && attachment->att_purge_tid == Thread::getCurrentThreadId())
 	{
 //		fb_assert(false); // recursive call - impossible ?
 		return;
@@ -8268,7 +8328,7 @@ static void purge_attachment(thread_db* tdbb, StableAttachmentPart* sAtt, unsign
 		return;
 
 	fb_assert(attachment->att_flags & ATT_shutdown);
-	attachment->att_purge_tid = Thread::getId();
+	attachment->att_purge_tid = Thread::getCurrentThreadId();
 
 	fb_assert(attachment->att_use_count > 0);
 	attachment = sAtt->getHandle();
@@ -8874,12 +8934,12 @@ namespace
 			return 0;
 		}
 
-		Thread::Handle th = params->thrHandle;
-		fb_assert(th);
+		fb_assert(params->thread.isCurrent());
+		Thread::Mark mark(params->thread);
 
 		try
 		{
-			shutThreadCollect->running(th);
+			shutThreadCollect->running(std::move(params->thread));
 			params->thdStartedSem.release();
 
 			MutexLockGuard guard(shutdownMutex, FB_FUNCTION);
@@ -8891,7 +8951,7 @@ namespace
 			iscLogException("attachmentShutdownThread", ex);
 		}
 
-		shutThreadCollect->ending(th);
+		shutThreadCollect->ending(mark);
 		return 0;
 	}
 } // anonymous namespace
@@ -9089,7 +9149,7 @@ bool TimeoutTimer::expired() const
 		return false;
 
 	const SINT64 t = currTime();
-	return t >= m_start + m_value;
+	return t >= m_start + m_value - 1;
 }
 
 unsigned int TimeoutTimer::timeToExpire() const
@@ -9176,7 +9236,7 @@ ISC_STATUS thread_db::getCancelState(ISC_STATUS* secondary)
 	if (tdbb_flags & (TDBB_verb_cleanup | TDBB_dfw_cleanup | TDBB_detaching | TDBB_wait_cancel_disable))
 		return FB_SUCCESS;
 
-	if (attachment && attachment->att_purge_tid != Thread::getId())
+	if (attachment && attachment->att_purge_tid != Thread::getCurrentThreadId())
 	{
 		if (attachment->att_flags & ATT_shutdown)
 		{
@@ -9686,7 +9746,7 @@ void JRD_shutdown_attachment(Attachment* attachment)
 
 		AttShutParams params;
 		params.attachments = queue;
-		Thread::start(attachmentShutdownThread, &params, THREAD_high, &params.thrHandle);
+		Thread::start(attachmentShutdownThread, &params, THREAD_high, &params.thread);
 		params.startCallCompleteSem.release();
 
 		queue.release();
@@ -9743,7 +9803,7 @@ void JRD_shutdown_attachments(Database* dbb)
 		{
 			AttShutParams params;
 			params.attachments = queue;
-			Thread::start(attachmentShutdownThread, &params, THREAD_high, &params.thrHandle);
+			Thread::start(attachmentShutdownThread, &params, THREAD_high, &params.thread);
 			params.startCallCompleteSem.release();
 
 			queue.release();

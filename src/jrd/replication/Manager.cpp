@@ -25,6 +25,7 @@
 #include "../common/isc_proto.h"
 #include "../common/isc_s_proto.h"
 #include "../jrd/jrd.h"
+#include "../jrd/cch_proto.h"
 
 #include "Manager.h"
 #include "Protocol.h"
@@ -102,6 +103,7 @@ Manager::Manager(const string& dbId,
 	  m_buffers(getPool()),
 	  m_queue(getPool()),
 	  m_queueSize(0),
+	  m_sequence(0),
 	  m_shutdown(false),
 	  m_signalled(false)
 {
@@ -112,10 +114,24 @@ Manager::Manager(const string& dbId,
 
 	dbb->ensureGuid(tdbb);
 	const Guid& guid = dbb->dbb_guid;
-	m_sequence = dbb->dbb_repl_sequence;
 
 	if (config->journalDirectory.hasData())
 	{
+		// At this point it is unknown if change log shared memory exists or not.
+		// To avoid race condition with concurrent changing of current replication
+		// sequence, take and hold shared lock on header page while creating
+		// ChangeLog instance.
+
+		WIN window(HEADER_PAGE_NUMBER);
+		CCH_FETCH(tdbb, &window, LCK_read, pag_header);
+
+		Cleanup releaseHeader([&] {
+			CCH_RELEASE(tdbb, &window);
+		});
+
+		// Call below will fetch header page with LCK_read lock, it is allowed and OK.
+		m_sequence = dbb->getReplSequence(tdbb);
+
 		m_changeLog = FB_NEW_POOL(getPool())
 			ChangeLog(getPool(), dbId, guid, m_sequence, config);
 	}
@@ -129,43 +145,24 @@ Manager::Manager(const string& dbId,
 
 	for (const auto& iter : m_config->syncReplicas)
 	{
-		string database = iter;
-		string login, password;
-
-		auto pos = database.find('@');
-		if (pos != string::npos)
-		{
-			const string temp = database.substr(0, pos);
-			database = database.substr(pos + 1);
-
-			pos = temp.find(':');
-			if (pos != string::npos)
-			{
-				login = temp.substr(0, pos);
-				password = temp.substr(pos + 1);
-			}
-			else
-			{
-				login = temp;
-			}
-		}
-
 		ClumpletWriter dpb(ClumpletReader::dpbList, MAX_DPB_SIZE);
 		dpb.insertByte(isc_dpb_no_db_triggers, 1);
 
-		if (login.hasData())
+		if (iter.username.hasData())
 		{
-			dpb.insertString(isc_dpb_user_name, login);
+			dpb.insertString(isc_dpb_user_name, iter.username);
 
-			if (password.hasData())
-				dpb.insertString(isc_dpb_password, password);
+			if (iter.password.hasData())
+				dpb.insertString(isc_dpb_password, iter.password);
 		}
 
-		const auto attachment = provider->attachDatabase(&localStatus, database.c_str(),
+		const auto attachment = provider->attachDatabase(&localStatus, iter.database.c_str(),
 												   	     dpb.getBufferLength(), dpb.getBuffer());
 		if (localStatus->getState() & IStatus::STATE_ERRORS)
 		{
 			logPrimaryStatus(m_config->dbName, &localStatus);
+			if (m_config->reportErrors)
+				(Arg::Gds(isc_repl_error) << Arg::StatusVector(&localStatus)).raise();
 			continue;
 		}
 
@@ -174,13 +171,15 @@ Manager::Manager(const string& dbId,
 		{
 			logPrimaryStatus(m_config->dbName, &localStatus);
 			attachment->detach(&localStatus);
+			if (m_config->reportErrors)
+				(Arg::Gds(isc_repl_error) << Arg::StatusVector(&localStatus)).raise();
 			continue;
 		}
 
 		m_replicas.add(FB_NEW_POOL(getPool()) SyncReplica(getPool(), attachment, replicator));
 	}
 
-	Thread::start(writer_thread, this, THREAD_medium, 0);
+	Thread::start(writer_thread, this, THREAD_medium);
 	m_startupSemaphore.enter();
 }
 

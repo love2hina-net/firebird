@@ -82,7 +82,7 @@ public:
 	}
 };
 
-typedef Firebird::BePlusTree<AllocItem, ULONG, MemoryPool, AllocItem> AllocItemTree;
+typedef Firebird::BePlusTree<AllocItem, ULONG, AllocItem> AllocItemTree;
 
 // Class to synchronize access to backup state
 
@@ -510,7 +510,7 @@ private:
 	bool shutDown;
 	bool allocIsValid;			// true, if alloc table cache is completely read from disk
 	bool master;				// this instance performs current begin\end backup process
-	bool stateBlocking;			// blocking AST handler doesn't released stateLock
+	std::atomic_bool stateBlocking;			// blocking AST handler doesn't released stateLock
 
 	NBackupStateLock* stateLock;
 	Firebird::RWLock localStateLock;	// must be acquired before global stateLock

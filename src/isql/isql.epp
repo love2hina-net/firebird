@@ -99,6 +99,7 @@ enum literal_string_type
 
 #if defined(WIN_NT)
 #include <windows.h>
+#include <VersionHelpers.h>
 #endif
 #include "ibase.h"
 #include "../isql/isql.h"
@@ -314,16 +315,15 @@ static inline int fb_isdigit(const char c)
 	return isdigit((int)(UCHAR)c);
 }
 
+typedef Firebird::Array<char> CharBuffer;
+Firebird::GlobalPtr<CharBuffer> charBuffer;
 
 #ifdef WIN_NT
-// This function is highly based on code written by https://github.com/xenu
-// He permitted our usage here: https://github.com/Perl/perl5/pull/18702#issuecomment-1156050577
-static int win32ReadConsole(FILE* file, char* buffer, size_t bufferSize)
+
+Firebird::GlobalPtr<Firebird::Array<WCHAR>> wideBuffer;
+
+static int win32ReadConsole(FILE* file, CharBuffer& mbBuffer)
 {
-	// This function is a workaround for a bug in Windows:
-	// https://github.com/microsoft/terminal/issues/4551
-	// tl;dr: ReadFile() and ReadConsoleA() return garbage when reading
-	// non-ASCII characters from the console with the 65001 codepage.
 	auto handle = (HANDLE) _get_osfhandle(fileno(file));
 
 	if (handle == INVALID_HANDLE_VALUE)
@@ -332,94 +332,56 @@ static int win32ReadConsole(FILE* file, char* buffer, size_t bufferSize)
 		return -1;
 	}
 
-	DWORD mode;
-	if (!GetConsoleMode(handle, &mode))
+	DWORD oldMode, newMode;
+	if (GetConsoleMode(handle, &oldMode))
+	{
+		newMode = oldMode | (ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+		if (newMode != oldMode)
+			SetConsoleMode(handle, oldMode);
+	}
+	else
 	{
 		fb_assert(false);
-		return -1;
+		newMode = oldMode = 0;
 	}
 
-	size_t leftToRead = bufferSize;
+	Firebird::Cleanup consoleMode([&] {
+		if (oldMode != newMode)
+			SetConsoleMode(handle, oldMode);
+	});
 
-	while (leftToRead)
+	// Before Windows 10, ReadConsole() can't work with relatively large input
+	// buffers and set ERROR_NOT_ENOUGH_MEMORY error. Thus, use initial buffer size
+	// twice less than for Windows 10 and handle error by reducing the buffer size.
+
+	static size_t maxLineLength = IsWindows10OrGreater() ? MAX_USHORT : MAX_SSHORT;
+	WCHAR* wideBuf = wideBuffer->getBuffer(maxLineLength, false);
+
+	DWORD charsRead;
+	while (!ReadConsoleW(handle, wideBuf, maxLineLength, &charsRead, NULL))
 	{
-		// The purpose of convertedBuf is to preserve partial UTF-8 (or of any
-		// other multibyte encoding) code points between read() calls. Since
-		// there's only one console, the buffer is global. It's needed because
-		// ReadConsoleW() returns a string of UTF-16 code units and its result,
-		// after conversion to the current console codepage, may not fit in the
-		// return buffer.
-		//
-		// The buffer's size is 8 because it will contain at most two UTF-8 code
-		// points.
-		static char convertedBuf[8];
-		static size_t convertedBufLen = 0;
-
-		if (convertedBufLen)
-		{
-			bool newline = false;
-			const size_t toWrite = MIN(convertedBufLen, leftToRead);
-
-			// Don't read anything if the *first* character is ^Z and
-			// ENABLE_PROCESSED_INPUT is enabled. On some versions of Windows,
-			// ReadFile() ignores ENABLE_PROCESSED_INPUT, but apparently it's a
-			// bug: https://github.com/microsoft/terminal/issues/4958
-			if (leftToRead == bufferSize && (mode & ENABLE_PROCESSED_INPUT) && convertedBuf[0] == 0x1A)
-				break;
-
-			// Are we returning a newline?
-			if (memchr(convertedBuf, '\n', toWrite) != 0)
-				newline = true;
-
-			memcpy(buffer, convertedBuf, toWrite);
-			buffer += toWrite;
-
-			// If there's anything left in convertedBuf, move it to the beginning of the buffer.
-			convertedBufLen -= toWrite;
-
-			if (convertedBufLen)
-				memmove(convertedBuf, convertedBuf + toWrite, convertedBufLen);
-
-			leftToRead -= toWrite;
-
-			// With ENABLE_LINE_INPUT enabled, we stop reading after the first
-			// newline, otherwise we stop reading after the first character.
-			if (!leftToRead || newline || (mode & ENABLE_LINE_INPUT) == 0)
-				break;
-		}
-
-		WCHAR wideBuf[2];
-		DWORD charsRead;
-
-		// Reading one code unit at a time is inefficient, but since this code
-		// is used only for the interactive console, that shouldn't matter.
-		if (!ReadConsoleW(handle, wideBuf, 1, &charsRead, 0))
-			return -1;
-
-		if (!charsRead)
-			break;
-
-		DWORD wideBufLen = 1;
-
-		if (wideBuf[0] >= 0xD800 && wideBuf[0] <= 0xDBFF)
-		{
-			// High surrogate, read one more code unit.
-			if (!ReadConsoleW(handle, wideBuf + 1, 1, &charsRead, 0))
-				return -1;
-
-			if (charsRead)
-				++wideBufLen;
-		}
-
-		convertedBufLen = WideCharToMultiByte(GetConsoleCP(), 0, wideBuf, wideBufLen,
-			convertedBuf, sizeof(convertedBuf), NULL, NULL);
-
-		if (!convertedBufLen)
-			return -1;
+		const DWORD error = GetLastError();
+		if (error == ERROR_NOT_ENOUGH_MEMORY && maxLineLength > 256)
+			maxLineLength -= 256;
+		else
+			Firebird::system_error::raise("ReadConsoleW", error);
 	}
 
-	return bufferSize - leftToRead;
+	if (!charsRead)
+		return 0;
+
+	int mbLength = WideCharToMultiByte(GetConsoleCP(), 0, wideBuf, charsRead,
+		NULL, 0, NULL, NULL);
+
+	if (!mbLength)
+		return -1;
+
+	mbLength = WideCharToMultiByte(GetConsoleCP(), 0, wideBuf, charsRead,
+		mbBuffer.getBuffer(mbLength, false), mbLength, NULL, NULL);
+
+	return mbLength;
 }
+
 #endif
 
 
@@ -540,7 +502,7 @@ static Firebird::ITransaction* D__trans = NULL;
 static Firebird::ITransaction* M__trans = NULL;
 static int global_numbufs;	// # of cache buffers on connect
 static Firebird::IStatement* global_Stmt = NULL;
-static SCHAR Password[128];
+static SCHAR Password[PASSWORD_LENGTH];
 static SCHAR Charset[128];
 static bool Merge_stderr;
 
@@ -587,6 +549,7 @@ public:
 		KeepTranParams = true;
 		TranParams->assign(DEFAULT_DML_TRANS_SQL);
 		PerTableStats = false;
+		WireStats = false;
 	}
 
 	ColList global_Cols;
@@ -611,6 +574,7 @@ public:
 	SCHAR ISQL_charset[MAXCHARSET_SIZE];
 	bool KeepTranParams;
 	bool PerTableStats;
+	bool WireStats;
 };
 
 static SetValues setValues;
@@ -808,20 +772,17 @@ static void atexit_fb_shutdown()
 
 int CLIB_ROUTINE main(int argc, char* argv[])
 {
-/**************************************
- *
- *	m a i n
- *
- **************************************
- *
- * Functional description
- *	This calls ISQL_main, and exists to
- *	isolate main which does not exist under
- *	MS Windows.
- *
- **************************************/
-
-	return ISQL_main(argc, argv);
+	try
+	{
+		return ISQL_main(argc, argv);
+	}
+	catch (const Firebird::Exception& ex)
+	{
+		Firebird::StaticStatusVector st;
+		ex.stuffException(st);
+		isc_print_status(st.begin());
+	}
+	return 1;
 }
 
 
@@ -1100,16 +1061,20 @@ static void readNextInputLine(const char* prompt)
 	do
 	{
 		// Read the line
-		char buffer[MAX_USHORT];
+		char* buffer;
 		int lineSize;
 
 #ifdef WIN_NT
 		if (!Input_file && isatty(fileno(Filelist->Ifp().indev_fpointer)))
-			lineSize = win32ReadConsole(Filelist->Ifp().indev_fpointer, buffer, sizeof(buffer));
+		{
+			lineSize = win32ReadConsole(Filelist->Ifp().indev_fpointer, charBuffer);
+			buffer = charBuffer->begin();
+		}
 		else
 #endif
 		{
-			if (fgets(buffer, sizeof(buffer), Filelist->Ifp().indev_fpointer) != NULL)
+			buffer = charBuffer->getBuffer(MAX_USHORT);
+			if (fgets(buffer, charBuffer->getCapacity(), Filelist->Ifp().indev_fpointer) != NULL)
 				lineSize = strlen(buffer);
 			else
 				lineSize = -1;
@@ -5381,7 +5346,7 @@ static processing_state frontend_set(const char* cmd, const char* const* parms,
 			exec_path_display,
 			sql, warning, sqlCont, heading, bail,
 			bulk_insert, maxrows, stmtTimeout,
-			keepTranParams,	perTableStats,
+			keepTranParams,	perTableStats, wireStats,
 			wrong
 		};
 		SetOptions(const optionsMap* inmap, size_t insize, int wrongval)
@@ -5422,7 +5387,8 @@ static processing_state frontend_set(const char* cmd, const char* const* parms,
 		{SetOptions::stmtTimeout, "LOCAL_TIMEOUT", 0},
 		{SetOptions::sqlCont, "DECFLOAT", 0},
 		{SetOptions::keepTranParams, "KEEP_TRAN_PARAMS", 9},
-		{SetOptions::perTableStats, "PER_TABLE_STATS", 7}
+		{SetOptions::perTableStats, "PER_TABLE_STATS", 7},
+		{SetOptions::wireStats, "WIRE_STATS", 4}
 	};
 
 	// Display current set options
@@ -5660,6 +5626,10 @@ static processing_state frontend_set(const char* cmd, const char* const* parms,
 
 	case SetOptions::perTableStats:
 		ret = do_set_command(parms[2], &setValues.PerTableStats);
+		break;
+
+	case SetOptions::wireStats:
+		ret = do_set_command(parms[2], &setValues.WireStats);
 		break;
 
 	default:
@@ -6452,6 +6422,7 @@ static processing_state print_sets()
 
 	print_set("Print statistics:", setValues.Stats);
 	print_set("Print per-table stats:", setValues.PerTableStats);
+	print_set("Print wire stats:", setValues.WireStats);
 	print_set("Echo commands:", setValues.Echo);
 	print_set("List format:", setValues.List);
 	print_set("Show Row Count:", setValues.Docount);
@@ -6534,9 +6505,9 @@ static processing_state help(const TEXT* what)
 		HLP_SET_ROOT,			// SET	  <option>			-- (use HELP SET for list)
 		HLP_SHELL,				// SHELL	<command>		-- execute Operating System command in sub-shell
 		HLP_SHOW,				// SHOW	 <object> [<name>]	-- display system information
-		HLP_OBJTYPE,			//	<object> = CHECK, DATABASE, DOMAIN, EXCEPTION, FILTER, FUNCTION, GENERATOR,
-		HLP_OBJTYPE2,			//			   GRANT, INDEX, PROCEDURE, ROLE, SQL DIALECT, SYSTEM, TABLE,
-		HLP_OBJTYPE3,			//			   TRIGGER, VERSION, VIEW
+		HLP_OBJTYPE,			//     <object> = CHECK, COLLATION, DATABASE, DOMAIN, EXCEPTION, FILTER, FUNCTION,
+		HLP_OBJTYPE2,			//                GENERATOR, GRANT, INDEX, PACKAGE, PROCEDURE, ROLE, SQL DIALECT,
+		HLP_OBJTYPE3,			//                SYSTEM, TABLE, TRIGGER, VERSION, USERS, VIEW, WIRE_STATISTICS
 		HLP_EXIT,				// EXIT					   -- exit and commit changes
 		HLP_QUIT,				// QUIT					   -- exit and roll back changes
 		0,
@@ -6568,6 +6539,7 @@ static processing_state help(const TEXT* what)
 		HLP_SETTIME,			//	SET TIME				-- toggle display of timestamp with DATE values
 		HLP_SETTERM,			//	SET TERM <string>		-- change statement terminator string
 		HLP_SETWIDTH,			//	SET WIDTH <col> [<n>]	-- set/unset print width to <n> for column <col>
+		HLP_SETWIRESTATS,		//	SET WIRE_stats			-- toggle display of wire (network) statistics
 		0,
 		HLP_ALL,				// All commands may be abbreviated to letters in CAPitals
 		-1						// end of list
@@ -6817,7 +6789,7 @@ static processing_state newdb(TEXT* dbname,
 	strcpy(dbname, save_database);
 	ISQL_FREE(save_database);
 
-	TEXT local_psw[BUFFER_LENGTH256];
+	TEXT local_psw[PASSWORD_LENGTH];
 	TEXT local_usr[BUFFER_LENGTH256];
 	TEXT local_sql_role[BUFFER_LENGTH256];
 
@@ -9004,6 +8976,10 @@ static processing_state process_statement(const TEXT* str2)
 	if (setValues.PerTableStats)
 		perTableStats->getStats(DB, true);
 
+	IsqlWireStats wireStats(DB);
+	if (setValues.WireStats)
+		wireStats.get(true);
+
 	// Prepare the dynamic query stored in string.
 	// But put this on the DDL transaction to get maximum visibility of
 	// metadata.
@@ -9172,6 +9148,9 @@ static processing_state process_statement(const TEXT* str2)
 			if (setValues.PerTableStats)
 				perTableStats->getStats(DB, false);
 
+			if (setValues.WireStats)
+				wireStats.print(false);
+
 			return ret;
 		}
 
@@ -9190,6 +9169,9 @@ static processing_state process_statement(const TEXT* str2)
 
 			if (setValues.PerTableStats)
 				perTableStats->getStats(DB, false);
+
+			if (setValues.WireStats)
+				wireStats.print(false);
 
 			return ret;
 		}
@@ -9237,6 +9219,9 @@ static processing_state process_statement(const TEXT* str2)
 
 		if (setValues.PerTableStats)
 			perTableStats->getStats(DB, false);
+
+		if (setValues.WireStats)
+			wireStats.print(false);
 
 		return ret;
 	}
@@ -9432,6 +9417,9 @@ static processing_state process_statement(const TEXT* str2)
 
 	if (setValues.PerTableStats)
 		perTableStats->getStats(DB, false);
+
+	if (setValues.WireStats)
+		wireStats.print(false);
 
 	if (pad)
 		ISQL_FREE(pad);
@@ -9929,4 +9917,113 @@ unsigned PerTableStats::loadRelNames(Firebird::IAttachment* att)
 	rs->release();
 
 	return maxLen;
+}
+
+/// class IsqlWireStats
+
+bool IsqlWireStats::get(bool initial)
+{
+	if (!m_att)
+		return false;
+
+	const UCHAR info[] = {
+		fb_info_wire_snd_packets,	fb_info_wire_rcv_packets,
+		fb_info_wire_out_packets,	fb_info_wire_in_packets,
+		fb_info_wire_snd_bytes,		fb_info_wire_rcv_bytes,
+		fb_info_wire_out_bytes,		fb_info_wire_in_bytes,
+		fb_info_wire_roundtrips,
+		isc_info_end
+	};
+
+	UCHAR buffer[128];
+
+	m_att->getInfo(fbStatus, sizeof(info), info, sizeof(buffer), buffer);
+
+	if (fbStatus->getState() & Firebird::IStatus::STATE_ERRORS)
+		return false;
+
+	Firebird::ClumpletReader p(Firebird::ClumpletReader::InfoResponse, buffer, sizeof(buffer));
+	for (; !p.isEof(); p.moveNext())
+	{
+		FB_UINT64* pField = nullptr;
+		switch (p.getClumpTag())
+		{
+		case fb_info_wire_snd_packets:
+			pField = &m_snd_packets;
+			break;
+		case fb_info_wire_rcv_packets:
+			pField = &m_rcv_packets;
+			break;
+		case fb_info_wire_out_packets:
+			pField = &m_out_packets;
+			break;
+		case fb_info_wire_in_packets:
+			pField = &m_in_packets;
+			break;
+		case fb_info_wire_snd_bytes:
+			pField = &m_snd_bytes;
+			break;
+		case fb_info_wire_rcv_bytes:
+			pField = &m_rcv_bytes;
+			break;
+		case fb_info_wire_out_bytes:
+			pField = &m_out_bytes;
+			break;
+		case fb_info_wire_in_bytes:
+			pField = &m_in_bytes;
+			break;
+		case fb_info_wire_roundtrips:
+			pField = &m_roundtrips;
+			break;
+		case isc_info_end:
+			break;
+		case isc_info_error:
+			// don't return false here, as we not put error into status
+			return true;
+			/* uncomment to show error (isc_infunk) instead
+			{
+				ISC_STATUS errs[3] = { isc_arg_gds, 0, isc_arg_end };
+				auto b = p.getBytes();
+				errs[1] = isc_portable_integer(b + 1, p.getClumpLength() - 1);
+				fbStatus->setErrors(errs);
+				return false;
+			}*/
+
+		default:
+			fb_assert(false);
+			break;
+		}
+
+		if (pField)
+		{
+			const FB_UINT64 val = p.getBigInt();
+			*pField = initial ? val : val - *pField;
+		}
+	}
+
+	return true;
+}
+
+bool IsqlWireStats::print(bool initial)
+{
+	if (!get(initial))
+	{
+		ISQL_errmsg(fbStatus);
+		return false;
+	}
+
+	IUTILS_printf2(Diag, "Wire logical statistics:%s", NEWLINE);
+	IUTILS_printf2(Diag, "  send packets = %8" SQUADFORMAT "%s", m_out_packets, NEWLINE);
+	IUTILS_printf2(Diag, "  recv packets = %8" SQUADFORMAT "%s", m_in_packets, NEWLINE);
+	IUTILS_printf2(Diag, "  send bytes   = %8" SQUADFORMAT "%s", m_out_bytes, NEWLINE);
+	IUTILS_printf2(Diag, "  recv bytes   = %8" SQUADFORMAT "%s", m_in_bytes, NEWLINE);
+
+	IUTILS_printf2(Diag, "Wire physical statistics:%s", NEWLINE);
+	IUTILS_printf2(Diag, "  send packets = %8" SQUADFORMAT "%s", m_snd_packets, NEWLINE);
+	IUTILS_printf2(Diag, "  recv packets = %8" SQUADFORMAT "%s", m_rcv_packets, NEWLINE);
+	IUTILS_printf2(Diag, "  send bytes   = %8" SQUADFORMAT "%s", m_snd_bytes, NEWLINE);
+	IUTILS_printf2(Diag, "  recv bytes   = %8" SQUADFORMAT "%s", m_rcv_bytes, NEWLINE);
+	IUTILS_printf2(Diag, "  roundtrips   = %8" SQUADFORMAT "%s", m_roundtrips, NEWLINE);
+
+	return true;
 }

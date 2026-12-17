@@ -54,8 +54,39 @@ static ValueExprNode* resolveUsingField(DsqlCompilerScratch* dsqlScratch, const 
 
 namespace
 {
+	class AutoActivateResetStreams : public AutoStorage
+	{
+	public:
+		AutoActivateResetStreams(CompilerScratch* csb, const RseNode* rse)
+			: m_csb(csb), m_streams(getPool()), m_flags(getPool())
+		{
+			rse->computeRseStreams(m_streams);
+
+			m_flags.resize(m_streams.getCount());
+
+			FB_SIZE_T pos = 0;
+			for (const auto stream : m_streams)
+			{
+				m_flags[pos++] = m_csb->csb_rpt[stream].csb_flags;
+				m_csb->csb_rpt[stream].csb_flags |= (csb_active | csb_sub_stream);
+			}
+		}
+
+		~AutoActivateResetStreams()
+		{
+			FB_SIZE_T pos = 0;
+			for (const auto stream : m_streams)
+				m_csb->csb_rpt[stream].csb_flags = m_flags[pos++];
+		}
+
+	private:
+		CompilerScratch* m_csb;
+		StreamList m_streams;
+		HalfStaticArray<USHORT, OPT_STATIC_ITEMS> m_flags;
+	};
+
 	// Search through the list of ANDed booleans to find comparisons
-	// referring streams of other select expressions.
+	// referring streams of the parent select expression.
 	// Extract those booleans and return them to the caller.
 
 	bool findDependentBooleans(CompilerScratch* csb,
@@ -92,7 +123,7 @@ namespace
 
 				for (const auto stream : streams)
 				{
-					if (!rseStreams.exist(stream))
+					if (rseStreams.exist(stream))
 					{
 						booleanStack.push(boolean);
 						*parentBoolean = nullptr;
@@ -109,6 +140,7 @@ namespace
 	// They are candidates to be converted into semi- or anti-joins.
 
 	bool findPossibleJoins(CompilerScratch* csb,
+						   const StreamList& rseStreams,
 						   BoolExprNode** parentBoolean,
 						   RecordSourceNodeStack& rseStack,
 						   BoolExprNodeStack& booleanStack)
@@ -118,10 +150,10 @@ namespace
 		const auto binaryNode = nodeAs<BinaryBoolNode>(boolNode);
 		if (binaryNode && binaryNode->blrOp == blr_and)
 		{
-			const bool found1 = findPossibleJoins(csb, binaryNode->arg1.getAddress(),
-				rseStack, booleanStack);
-			const bool found2 = findPossibleJoins(csb, binaryNode->arg2.getAddress(),
-				rseStack, booleanStack);
+			const bool found1 = findPossibleJoins(csb, rseStreams,
+				binaryNode->arg1.getAddress(), rseStack, booleanStack);
+			const bool found2 = findPossibleJoins(csb, rseStreams,
+				binaryNode->arg2.getAddress(), rseStack, booleanStack);
 
 			if (!binaryNode->arg1 && !binaryNode->arg2)
 				*parentBoolean = nullptr;
@@ -138,19 +170,20 @@ namespace
 		if (rseNode && (rseNode->blrOp == blr_any || rseNode->blrOp == blr_ansi_any))
 		{
 			auto rse = rseNode->rse;
-			fb_assert(rse);
+			fb_assert(rse && (rse->flags & RseNode::FLAG_SUB_QUERY));
 
-			if (rse->rse_boolean && rse->rse_jointype == blr_inner &&
+			if (rse->rse_boolean && rse->isInnerJoin() &&
 				!rse->rse_first && !rse->rse_skip && !rse->rse_plan)
 			{
-				StreamList streams;
-				rse->computeRseStreams(streams);
+				// Find booleans convertable into semi-joins
 
 				BoolExprNodeStack booleans;
-				if (findDependentBooleans(csb, streams,
+				if (findDependentBooleans(csb, rseStreams,
 										  rse->rse_boolean.getAddress(),
 										  booleans))
 				{
+					// Compose the conjunct boolean
+
 					fb_assert(booleans.hasData());
 					auto boolean = booleans.pop();
 					while (booleans.hasData())
@@ -162,11 +195,44 @@ namespace
 						boolean = andNode;
 					}
 
-					rse->flags |= RseNode::FLAG_SEMI_JOINED;
-					rseStack.push(rse);
-					booleanStack.push(boolean);
-					*parentBoolean = nullptr;
-					return true;
+					// Ensure that no external references are left inside the subquery.
+					// If so, mark the RSE as joined and add it to the stack.
+
+					SortedStreamList streams;
+					rse->collectStreams(streams);
+
+					bool dependent = false;
+					for (const auto stream : streams)
+					{
+						if (rseStreams.exist(stream))
+						{
+							dependent = true;
+							break;
+						}
+					}
+
+					if (!dependent)
+					{
+						rse->flags &= ~RseNode::FLAG_SUB_QUERY;
+						rseStack.push(rse);
+						booleanStack.push(boolean);
+						*parentBoolean = nullptr;
+						return true;
+					}
+
+					// Otherwise, restore the original sub-query by adding
+					// the collected booleans back to the RSE.
+
+					if (rse->rse_boolean)
+					{
+						const auto andNode = FB_NEW_POOL(csb->csb_pool)
+							BinaryBoolNode(csb->csb_pool, blr_and);
+						andNode->arg1 = boolean;
+						andNode->arg2 = rse->rse_boolean;
+						boolean = andNode;
+					}
+
+					rse->rse_boolean = boolean;
 				}
 			}
 		}
@@ -918,7 +984,7 @@ void RelationSourceNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseN
 	// 1) If the view has a projection, sort, first/skip or explicit plan.
 	// 2) If it's part of an outer join.
 
-	if (rse->rse_jointype != blr_inner || // viewRse->rse_jointype != blr_inner || ???
+	if (!rse->isInnerJoin() || // !viewRse->isInnerJoin() || ???
 		viewRse->rse_sorted || viewRse->rse_projection || viewRse->rse_first ||
 		viewRse->rse_skip || viewRse->rse_plan)
 	{
@@ -2108,21 +2174,29 @@ RecordSource* UnionSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool /*i
 // Identify all of the streams for which a dbkey may need to be carried through a sort.
 void UnionSourceNode::computeDbKeyStreams(StreamList& streamList) const
 {
-	const NestConst<RseNode>* ptr = clauses.begin();
-
-	for (const NestConst<RseNode>* const end = clauses.end(); ptr != end; ++ptr)
-		(*ptr)->computeDbKeyStreams(streamList);
+	for (const auto& clause : clauses)
+		clause->computeDbKeyStreams(streamList);
 }
 
 bool UnionSourceNode::computable(CompilerScratch* csb, StreamType stream,
 	bool allowOnlyCurrentStream, ValueExprNode* /*value*/)
 {
-	NestConst<RseNode>* ptr = clauses.begin();
-
-	for (NestConst<RseNode>* const end = clauses.end(); ptr != end; ++ptr)
+	for (auto& clause : clauses)
 	{
-		if (!(*ptr)->computable(csb, stream, allowOnlyCurrentStream, NULL))
+		if (!clause->computable(csb, stream, allowOnlyCurrentStream, NULL))
 			return false;
+	}
+
+	for (auto& map : maps)
+	{
+		for (auto& source : map->sourceList)
+		{
+			if (!source->computable(csb, stream, allowOnlyCurrentStream, NULL))
+				return false;
+		}
+
+		// dimitr: no need to process also map->targetList,
+		// as its nodes are purely local to the union stream
 	}
 
 	return true;
@@ -2131,8 +2205,17 @@ bool UnionSourceNode::computable(CompilerScratch* csb, StreamType stream,
 void UnionSourceNode::findDependentFromStreams(const CompilerScratch* csb,
 	StreamType currentStream, SortedStreamList* streamList)
 {
-	for (auto clause : clauses)
+	for (auto& clause : clauses)
 		clause->findDependentFromStreams(csb, currentStream, streamList);
+
+	for (auto& map : maps)
+	{
+		for (auto& source : map->sourceList)
+			source->findDependentFromStreams(csb, currentStream, streamList);
+
+		// dimitr: no need to process also map->targetList,
+		// as its nodes are purely local to the union stream
+	}
 }
 
 
@@ -2937,14 +3020,14 @@ RseNode* RseNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	ValueExprNode* skip = rse_skip;
 	PlanNode* plan = rse_plan;
 
-	if (rse_jointype == blr_inner)
+	if (isInnerJoin())
 		csb->csb_inner_booleans.push(rse_boolean);
 
 	// zip thru RseNode expanding views and inner joins
 	for (auto sub : rse_relations)
 		processSource(tdbb, csb, this, sub, &boolean, stack);
 
-	if (rse_jointype == blr_inner)
+	if (isInnerJoin())
 		csb->csb_inner_booleans.pop();
 
 	// Now, rebuild the RseNode block.
@@ -3021,7 +3104,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		return;
 	}
 
-	if (rse_jointype != blr_inner && dbb->dbb_config->getOuterJoinConversion())
+	if (isOuterJoin() && dbb->dbb_config->getOuterJoinConversion())
 	{
 		// Check whether any of the upper level booleans (those belonging to the WHERE clause)
 		// is able to filter out rows from the "inner" streams. If this is the case,
@@ -3036,7 +3119,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		StreamList streams;
 
 		// First check the left stream of the full outer join
-		if (rse_jointype == blr_full)
+		if (isFullJoin())
 		{
 			rse1->computeRseStreams(streams);
 
@@ -3058,7 +3141,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		{
 			if (boolean && boolean->ignoreNulls(streams))
 			{
-				if (rse_jointype == blr_full)
+				if (isFullJoin())
 				{
 					// We should transform FULL join to RIGHT join,
 					// but as we don't allow them inside the engine
@@ -3082,9 +3165,8 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 	// where we are just trying to inner join more than 2 streams. If possible,
 	// try to flatten the tree out before we go any further.
 
-	if (!isLateral() && !isSemiJoined() &&
-		rse->rse_jointype == blr_inner &&
-		rse_jointype == blr_inner &&
+	if (!isLateral() &&
+		rse->isInnerJoin() && isInnerJoin() &&
 		!rse_sorted && !rse_projection &&
 		!rse_first && !rse_skip && !rse_plan)
 	{
@@ -3173,11 +3255,15 @@ RecordSource* RseNode::compile(thread_db* tdbb, Optimizer* opt, bool innerSubStr
 
 	const auto csb = opt->getCompilerScratch();
 
+	StreamList rseStreams;
+	computeRseStreams(rseStreams);
+
 	BoolExprNodeStack conjunctStack;
+	StreamStateHolder stateHolder(csb, opt->getOuterStreams());
 
 	// pass RseNode boolean only to inner substreams because join condition
 	// should never exclude records from outer substreams
-	if (opt->isInnerJoin() || (opt->isLeftJoin() && innerSubStream))
+	if (opt->isInnerJoin() || ((opt->isLeftJoin() || opt->isSpecialJoin()) && innerSubStream))
 	{
 		// AB: For an (X LEFT JOIN Y) mark the outer-streams (X) as
 		// active because the inner-streams (Y) are always "dependent"
@@ -3185,56 +3271,86 @@ RecordSource* RseNode::compile(thread_db* tdbb, Optimizer* opt, bool innerSubStr
 		//
 		// dimitr: the same for lateral derived tables in inner joins
 
-		StreamStateHolder stateHolder(csb, opt->getOuterStreams());
-
-		if (opt->isLeftJoin() || isLateral() || isSemiJoined())
-		{
+		if (!opt->isInnerJoin() || isLateral())
 			stateHolder.activate();
 
-			if (opt->isLeftJoin() || isSemiJoined())
-			{
-				// Push all conjuncts except "missing" ones (e.g. IS NULL)
-				for (auto iter = opt->getConjuncts(false, true); iter.hasData(); ++iter)
-					conjunctStack.push(iter);
-			}
-		}
-		else
+		// For outer joins, push all conjuncts except "missing" ones (e.g. IS NULL)
+		for (auto iter = opt->getConjuncts(false, opt->isLeftJoin()); iter.hasData(); ++iter)
 		{
-			for (auto iter = opt->getConjuncts(); iter.hasData(); ++iter)
+			if (iter->containsAnyStream(rseStreams))
 				conjunctStack.push(iter);
 		}
 
-		return opt->compile(this, &conjunctStack);
+		if (opt->isSpecialJoin() && !opt->deliverJoinConjuncts(this, conjunctStack))
+		{
+			conjunctStack.clear();
+			firstRows = false;
+		}
 	}
-
-	// Push only parent conjuncts to the outer stream
-	for (auto iter = opt->getConjuncts(true, false); iter.hasData(); ++iter)
-		conjunctStack.push(iter);
+	else
+	{
+		// Push only parent conjuncts to the outer stream
+		for (auto iter = opt->getConjuncts(true, false); iter.hasData(); ++iter)
+		{
+			if (iter->containsAnyStream(rseStreams))
+				conjunctStack.push(iter);
+		}
+	}
 
 	return opt->compile(this, &conjunctStack);
 }
 
 RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 {
-	if (rse_jointype != blr_inner || !rse_boolean)
+	if (!isInnerJoin() || !rse_boolean || rse_plan)
 		return nullptr;
 
 	const auto dbb = tdbb->getDatabase();
 	if (!dbb->dbb_config->getSubQueryConversion())
 		return nullptr;
 
+	// If the sub-query is nested inside the other sub-query which wasn't converted into semi-join,
+	// it makes no sense to apply a semi-join at the deeper levels, as a sub-query is expected
+	// to be executed repeatedly.
+	// This is a temporary fix until nested loop semi-joins are allowed by the optimizer.
+
+	if (flags & FLAG_SUB_QUERY)
+		return nullptr;
+
+	for (const auto node : csb->csb_current_nodes)
+	{
+		if (const auto rse = nodeAs<RseNode>(node))
+		{
+			if (rse->flags & FLAG_SUB_QUERY)
+				return nullptr;
+		}
+	}
+
 	RecordSourceNodeStack rseStack;
 	BoolExprNodeStack booleanStack;
 
 	// Find possibly joinable sub-queries
 
-	if (!findPossibleJoins(csb, rse_boolean.getAddress(), rseStack, booleanStack))
+	StreamList rseStreams;
+	computeRseStreams(rseStreams);
+
+	if (!findPossibleJoins(csb, rseStreams, rse_boolean.getAddress(), rseStack, booleanStack))
 		return nullptr;
 
 	fb_assert(rseStack.hasData() && booleanStack.hasData());
 	fb_assert(rseStack.getCount() == booleanStack.getCount());
 
-	// Create joins between the original node and detected joinable nodes
+	// Create joins between the original node and detected joinable nodes.
+	// Preserve FIRST/SKIP nodes at their original position, i.e. outside semi-joins.
+
+	const auto first = rse_first;
+	rse_first = nullptr;
+
+	const auto skip = rse_skip;
+	rse_skip = nullptr;
+
+	const auto orgFlags = flags;
+	flags = 0;
 
 	auto rse = this;
 	while (rseStack.hasData())
@@ -3247,9 +3363,25 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 
 		newRse->rse_jointype = blr_inner;
 		newRse->rse_boolean = booleanStack.pop();
+		newRse->flags = FLAG_SPECIAL_JOIN;
 
 		rse = newRse;
 	}
+
+	if (first || skip)
+	{
+		const auto newRse = FB_NEW_POOL(*tdbb->getDefaultPool())
+			RseNode(*tdbb->getDefaultPool());
+
+		newRse->rse_relations.add(rse);
+		newRse->rse_jointype = blr_inner;
+		newRse->rse_first = first;
+		newRse->rse_skip = skip;
+
+		rse = newRse;
+	}
+
+	rse->flags |= orgFlags;
 
 	return rse;
 }
@@ -3523,10 +3655,7 @@ bool RseNode::computable(CompilerScratch* csb, StreamType stream,
 		return false;
 
 	// Set sub-streams of rse active
-	StreamList streams;
-	computeRseStreams(streams);
-	StreamStateHolder streamHolder(csb, streams);
-	streamHolder.activate(true);
+	AutoActivateResetStreams activator(csb, this);
 
 	// Check sub-stream
 	if ((rse_boolean && !rse_boolean->computable(csb, stream, allowOnlyCurrentStream)) ||

@@ -1157,6 +1157,17 @@ void EXE_execute_triggers(thread_db* tdbb,
 	{
 		for (TrigVector::iterator ptr = vector->begin(); ptr != vector->end(); ++ptr)
 		{
+			// The system trigger that implement cascading action can be skipped if
+			// no PK/UK field have been changed by UPDATE.
+
+			if ((which_trig == StmtNode::POST_TRIG) && (trigger_action == TRIGGER_UPDATE) &&
+				(ptr->sysTrigger == fb_sysflag_referential_constraint))
+			{
+				fb_assert(new_rpb);
+				if (!(new_rpb->rpb_runtime_flags & RPB_uk_updated))
+					continue;
+			}
+
 			if (trigger_action == TRIGGER_DDL && ddl_action)
 			{
 				// Skip triggers not matching our action
@@ -1185,6 +1196,9 @@ void EXE_execute_triggers(thread_db* tdbb,
 					{
 						trigger->req_rpb[0].rpb_number = old_rpb->rpb_number;
 						trigger->req_rpb[0].rpb_number.setValid(true);
+
+						// This allows to use OLD.RDB$RECORD_VERSION in triggers
+						trigger->req_rpb[0].rpb_transaction_nr = old_rec->getTransactionNumber();
 					}
 					else
 						trigger->req_rpb[0].rpb_number.setValid(false);
@@ -1203,6 +1217,9 @@ void EXE_execute_triggers(thread_db* tdbb,
 					{
 						trigger->req_rpb[1].rpb_number = new_rpb->rpb_number;
 						trigger->req_rpb[1].rpb_number.setValid(true);
+
+						// This allows to use NEW.RDB$RECORD_VERSION in triggers
+						trigger->req_rpb[1].rpb_transaction_nr = new_rec->getTransactionNumber();
 					}
 					else
 						trigger->req_rpb[1].rpb_number.setValid(false);

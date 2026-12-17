@@ -1100,7 +1100,8 @@ void PAG_header(thread_db* tdbb, bool info)
 	fb_assert(attachment);
 
 	WIN window(HEADER_PAGE_NUMBER);
-	header_page* header = (header_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_header);
+	pag* page = CCH_FETCH(tdbb, &window, LCK_read, pag_header);
+	header_page* header = (header_page*) page;
 
 	try {
 
@@ -1218,6 +1219,30 @@ void PAG_header(thread_db* tdbb, bool info)
 			dbb->dbb_replica_mode = REPLICA_READ_WRITE;
 		else
 			fb_assert(false);
+	}
+
+	// If database in backup lock state...
+	if (!info && dbb->dbb_backup_manager->getState() != Ods::hdr_nbak_normal)
+	{
+		// refetch some data from the header, because it could be changed in the delta file
+		// (as initially PAG_init2 reads the header from the main file and these values
+		// may be outdated there)
+		for (const UCHAR* p = header->hdr_data; *p != HDR_end; p += 2u + p[1])
+		{
+			switch (*p)
+			{
+			case HDR_sweep_interval:
+				fb_assert(p[1] == sizeof(SLONG));
+				memcpy(&dbb->dbb_sweep_interval, p + 2, sizeof(SLONG));
+				break;
+
+			case HDR_repl_seq:
+				fb_assert(p[1] == sizeof(FB_UINT64));
+				memcpy(&dbb->dbb_repl_sequence, p + 2, sizeof(FB_UINT64));
+				break;
+
+			}
+		}
 	}
 
 	}	// try
@@ -2270,27 +2295,32 @@ ULONG PageSpace::lastUsedPage()
 
 	page_inv_page* pip = (page_inv_page*) window.win_buffer;
 
-	int last_bit = pip->pip_used;
-	int byte_num = last_bit / 8;
-	UCHAR mask = 1 << (last_bit % 8);
-	while (last_bit >= 0 && (pip->pip_bits[byte_num] & mask))
+	int last_bit = pip->pip_used - 1;
+	if (pip->pip_used > 0)
 	{
-		if (mask == 1)
+		int byte_num = last_bit / 8;
+		UCHAR mask = 1 << (last_bit % 8);
+		while (last_bit >= 0 && (pip->pip_bits[byte_num] & mask))
 		{
-			mask = 0x80;
-			byte_num--;
-			//fb_assert(byte_num > -1); ???
-		}
-		else
-			mask >>= 1;
+			if (mask == 1)
+			{
+				mask = 0x80;
+				byte_num--;
+				//fb_assert(byte_num > -1); ???
+			}
+			else
+				mask >>= 1;
 
-		last_bit--;
+			last_bit--;
+		}
 	}
 
 	CCH_RELEASE(tdbb, &window);
 	pipMaxKnown = pipLast;
 
-	return last_bit + (pipLast == pipFirst ? 0 : pipLast);
+	if (pipLast == pipFirst)
+		return last_bit > 0 ? last_bit : 0;
+	return pipLast + last_bit + 1;
 }
 
 ULONG PageSpace::lastUsedPage(const Database* dbb)

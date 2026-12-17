@@ -120,7 +120,9 @@ static bool_t xdr_trrq_blr(RemoteXdr*, CSTRING*);
 static bool_t xdr_trrq_message(RemoteXdr*, USHORT);
 static bool_t xdr_bytes(RemoteXdr*, void*, ULONG);
 static bool_t xdr_blob_stream(RemoteXdr*, SSHORT, CSTRING*);
+static bool_t xdr_blobBuffer(RemoteXdr* xdrs, RemBlobBuffer* buff);
 static Rsr* getStatement(RemoteXdr*, USHORT);
+static Rtr* getTransaction(RemoteXdr*, USHORT);
 
 
 inline void fixupLength(const RemoteXdr* xdrs, ULONG& length)
@@ -302,6 +304,9 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 #endif
 
 	const auto port = xdrs->x_public;
+
+	if (xdrs->x_op != XDR_FREE)
+		port->bumpLogPackets(xdrs->x_op == XDR_ENCODE ? rem_port::SEND : rem_port::RECEIVE);
 
 	switch (p->p_operation)
 	{
@@ -665,6 +670,8 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			MAP(xdr_u_long, sqldata->p_sqldata_timeout);
 		if (port->port_protocol >= PROTOCOL_FETCH_SCROLL)
 			MAP(xdr_u_long, sqldata->p_sqldata_cursor_flags);
+		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+			MAP(xdr_u_long, sqldata->p_sqldata_inline_blob_size);
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
 
@@ -686,6 +693,10 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			return P_FALSE(xdrs, p);
 		}
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(prep_stmt->p_sqlst_out_message_number));
+
+		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+			MAP(xdr_u_long, prep_stmt->p_sqlst_inline_blob_size);
+
 		// Fall into ...
 
 	case op_exec_immediate:
@@ -1027,7 +1038,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 				if (xdrs->x_op == XDR_DECODE)
 				{
-					Firebird::Arg::StatusVector sv(ptr->value());
+					Arg::StatusVector sv(ptr->value());
 					LocalStatus to;
 					sv.copyTo(&to);
 					delete ptr;
@@ -1090,6 +1101,9 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(b->p_batch_statement));
 			MAP(xdr_cstring_const, b->p_batch_blob_bpb);
 
+			if (xdrs->x_op == XDR_FREE)
+				return P_TRUE(xdrs, p);
+
 			Rsr* statement = getStatement(xdrs, b->p_batch_statement);
 			if (!statement)
 				return P_FALSE(xdrs, p);
@@ -1127,6 +1141,41 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(repl->p_repl_database));
 			MAP(xdr_cstring_const, repl->p_repl_data);
 			DEBUG_PRINTSIZE(xdrs, p->p_operation);
+
+			return P_TRUE(xdrs, p);
+		}
+
+	case op_inline_blob:
+		{
+			P_INLINE_BLOB* p_blob = &p->p_inline_blob;
+			MAP(xdr_short, reinterpret_cast<SSHORT&>(p_blob->p_tran_id));
+			MAP(xdr_quad, p_blob->p_blob_id);
+
+			if (xdrs->x_op == XDR_ENCODE)
+			{
+				MAP(xdr_response, p_blob->p_blob_info);
+				if (!xdr_blobBuffer(xdrs, p_blob->p_blob_data))
+					return P_FALSE(xdrs, p);
+			}
+			else if (xdrs->x_op == XDR_DECODE)
+			{
+				Rtr* tran = getTransaction(xdrs, p_blob->p_tran_id);
+
+				if (!tran)
+					return P_FALSE(xdrs, p);
+
+				MAP(xdr_response, p_blob->p_blob_info);
+
+				AutoPtr<Rbl> blb = tran->createInlineBlob();
+				p_blob->p_blob_data = &blb->rbl_data;
+
+				if (!xdr_blobBuffer(xdrs, p_blob->p_blob_data))
+				{
+					tran->rtr_inline_blob = nullptr;
+					return P_FALSE(xdrs, p);
+				}
+				blb.release();
+			}
 
 			return P_TRUE(xdrs, p);
 		}
@@ -1764,6 +1813,9 @@ static bool_t xdr_slice(RemoteXdr* xdrs, lstring* slice, /*USHORT sdl_length,*/ 
 	if (!xdr_long(xdrs, reinterpret_cast<SLONG*>(&slice->lstr_length)))
 		return FALSE;
 
+	if ((xdrs->x_op != XDR_FREE) && !sdl)
+		return FALSE;
+
 	// Handle operation specific stuff, particularly memory allocation/deallocation
 
 	switch (xdrs->x_op)
@@ -1808,8 +1860,8 @@ static bool_t xdr_slice(RemoteXdr* xdrs, lstring* slice, /*USHORT sdl_length,*/ 
 
 	struct sdl_info info;
 	{
-		Firebird::LocalStatus ls;
-		Firebird::CheckStatusWrapper s(&ls);
+		LocalStatus ls;
+		CheckStatusWrapper s(&ls);
 		if (SDL_info(&s, sdl, &info, 0))
 			return FALSE;
 	}
@@ -2076,7 +2128,11 @@ static bool_t xdr_status_vector(RemoteXdr* xdrs, DynamicStatusVector*& vector)
 			break;
 
 		case isc_arg_number:
-		default:
+		case isc_arg_unix:
+		case isc_arg_win32:
+		case isc_arg_gds:
+		case isc_arg_warning:
+		case isc_arg_next_mach:
 			if (xdrs->x_op == XDR_ENCODE)
 				vec = *vectorEncode++;
 			if (!xdr_long(xdrs, &vec))
@@ -2084,6 +2140,9 @@ static bool_t xdr_status_vector(RemoteXdr* xdrs, DynamicStatusVector*& vector)
 			if (xdrs->x_op == XDR_DECODE)
 				vectorDecode.push((ISC_STATUS) vec);
 			break;
+
+		default:
+			goto brk;
 		}
 	}
 
@@ -2200,6 +2259,11 @@ static bool_t xdr_trrq_message( RemoteXdr* xdrs, USHORT msg_type)
 	rem_port* port = xdrs->x_public;
 	Rpr* procedure = port->port_rpr;
 
+	// normally that never happens
+	fb_assert(procedure);
+	if (!procedure)
+		return false;
+
 	if (msg_type == 1)
 		return xdr_message(xdrs, procedure->rpr_out_msg, procedure->rpr_out_format);
 
@@ -2265,6 +2329,23 @@ static Rsr* getStatement(RemoteXdr* xdrs, USHORT statement_id)
 	}
 
 	return port->port_statement;
+}
+
+static Rtr* getTransaction(RemoteXdr* xdrs, USHORT tran_id)
+{
+	rem_port* port = xdrs->x_public;
+
+	if (tran_id >= port->port_objects.getCount())
+		return nullptr;
+
+	try
+	{
+		return port->port_objects[tran_id];
+	}
+	catch (const status_exception&)
+	{
+		return nullptr;
+	}
 }
 
 static bool_t xdr_blob_stream(RemoteXdr* xdrs, SSHORT statement_id, CSTRING* strmPortion)
@@ -2484,4 +2565,54 @@ private:
 	statement->rsr_batch_stream = localStrm;
 
 	return TRUE;
+}
+
+static bool_t xdr_blobBuffer(RemoteXdr* xdrs, RemBlobBuffer* buff)
+{
+	SLONG len;
+	UCHAR* data;
+	static const SCHAR filler[4] = { 0, 0, 0, 0 };
+
+	switch (xdrs->x_op)
+	{
+	case XDR_ENCODE:
+		len = buff->getCount();
+		if (!xdr_long(xdrs, &len))
+			return FALSE;
+
+		data = buff->begin();
+		if (len && !xdrs->x_putbytes(reinterpret_cast<const SCHAR*>(data), len))
+			return FALSE;
+
+		len = (4 - len) & 3;
+		if (len)
+			return xdrs->x_putbytes(filler, len);
+
+		return TRUE;
+
+	case XDR_DECODE:
+		if (!xdr_long(xdrs, &len))
+			return FALSE;
+
+		if (len)
+		{
+			data = buff->getBuffer(len);
+			if (!xdrs->x_getbytes(reinterpret_cast<SCHAR*>(data), len))
+				return FALSE;
+		}
+
+		len = (4 - len) & 3;
+		if (len)
+		{
+			SCHAR trash[4];
+			return xdrs->x_getbytes(trash, len);
+		}
+
+		return TRUE;
+
+	case XDR_FREE:
+		return TRUE;
+	}
+
+	return FALSE;
 }

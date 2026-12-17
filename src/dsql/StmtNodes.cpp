@@ -2607,6 +2607,8 @@ EraseNode* EraseNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 
 	csb->csb_rpt[stream].csb_flags |= csb_update;
 
+	impureOffset = csb->allocImpure<impure_state>();
+
 	return this;
 }
 
@@ -2667,6 +2669,8 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 	{
 		case Request::req_evaluate:
 		{
+			impure->sta_state = 0;
+
 			if (!(marks & MARK_AVOID_COUNTERS))
 				request->req_records_affected.bumpModified(false);
 
@@ -6034,6 +6038,9 @@ StmtNode* MergeNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		auto relNode = FB_NEW_POOL(dsqlScratch->getPool()) RelationSourceNode(dsqlScratch->getPool());
 		relNode->dsqlContext = source->dsqlContext;
 
+		// Collect contexts that will be used for blr_derived_expr generation.
+		PASS1_expand_contexts(source->dsqlContext->ctx_main_derived_contexts, source->dsqlContext);
+
 		return FB_NEW_POOL(dsqlScratch->getPool()) DerivedFieldNode(dsqlScratch->getPool(), source->dsqlContext,
 			MAKE_constant("1", CONSTANT_BOOLEAN));
 	};
@@ -7240,6 +7247,7 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 	{
 		const Format* const orgFormat = newFormat;
 		orgRecord = VIO_record(tdbb, orgRpb, orgFormat, tdbb->getDefaultPool());
+		orgRecord->setTransactionNumber(orgRpb->rpb_transaction_nr);
 		orgRpb->rpb_address = orgRecord->getData();
 		orgRpb->rpb_length = orgFormat->fmt_length;
 		orgRpb->rpb_format_number = orgFormat->fmt_version;
@@ -7251,6 +7259,10 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 
 	newRpb->rpb_number = orgRpb->rpb_number;
 	newRpb->rpb_number.setValid(true);
+
+	// This allows to use NEW.RDB$RECORD_VERSION in triggers and indices.
+	// Value for OLD context is already set in VIO_data().
+	newRpb->rpb_record->setTransactionNumber(transaction->tra_number);
 
 	if (mapView)
 	{
@@ -8271,6 +8283,9 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 	// 			even if the valid stream marker is present for OLD/NEW trigger contexts
 	rpb->rpb_number.setValue(BOF_NUMBER);
 
+	// This allows to use NEW.RDB$RECORD_VERSION in triggers and indices
+	rpb->rpb_record->setTransactionNumber(transaction->tra_number);
+
 	// CVC: This small block added by Ann Harrison to
 	// start with a clean empty buffer and so avoid getting
 	// new record buffer with misleading information. Fixes
@@ -9006,6 +9021,9 @@ SetTransactionNode* SetTransactionNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 
 	if (autoCommit.specified)
 		dsqlScratch->appendUChar(isc_tpb_autocommit);
+
+	if (autoReleaseTempBlobID.specified)
+		dsqlScratch->appendUChar(isc_tpb_auto_release_temp_blobid);
 
 	if (lockTimeout.specified)
 	{
@@ -10433,7 +10451,13 @@ static ReturningClause* dsqlProcessReturning(DsqlCompilerScratch* dsqlScratch, d
 
 				// When RETURNING context marked with CTX_null is processed first, parameter
 				// node should be fixed when resolving parameters in the real context.
-				if (nodeIs<NullNode>(parameterNode->dsqlParameter->par_node))
+
+				auto parNode = parameterNode->dsqlParameter->par_node;
+
+				if (const auto aliasNode = nodeAs<DsqlAliasNode>(parNode))
+					parNode = aliasNode->value;
+
+				if (nodeIs<NullNode>(parNode))
 				{
 					parameterNode->dsqlParameter->par_node = src;
 					DsqlDescMaker::fromNode(dsqlScratch, &parameterNode->dsqlParameter->par_desc, src, true);

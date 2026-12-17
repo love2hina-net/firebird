@@ -121,6 +121,7 @@ void NBackupStateLock::blockingAstHandler(thread_db* tdbb)
 	}
 
 	{	// scope
+		backup_manager->stateBlocking = true;
 		Firebird::MutexUnlockGuard counterGuard(counterMutex, FB_FUNCTION);
 		backup_manager->stateBlocking = !backup_manager->localStateLock.tryBeginWrite(FB_FUNCTION);
 		if (backup_manager->stateBlocking)
@@ -652,7 +653,7 @@ bool BackupManager::actualizeAlloc(thread_db* tdbb, bool haveGlobalLock)
 		// For SuperServer this routine is really executed only at database startup when
 		// it has exlock or when exclusive access to database is enabled
 		if (!alloc_table)
-			alloc_table = FB_NEW_POOL(*database->dbb_permanent) AllocItemTree(database->dbb_permanent);
+			alloc_table = FB_NEW_POOL(*database->dbb_permanent) AllocItemTree(*database->dbb_permanent);
 
 		while (true)
 		{
@@ -910,6 +911,8 @@ BackupManager::BackupManager(thread_db* tdbb, Database* _database, int ini_state
 	// Align it at sector boundary for faster IO (also guarantees correct alignment for ULONG later)
 	UCHAR* temp_buffers = reinterpret_cast<UCHAR*>
 		(temp_buffers_space.getAlignedBuffer(database->dbb_page_size * 3, database->getIOBlockSize()));
+
+	memset(temp_buffers, 0, database->dbb_page_size * 3);
 
 	backup_state = ini_state;
 

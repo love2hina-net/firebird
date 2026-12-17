@@ -55,7 +55,7 @@
 
 #ifdef UNIX
 
-#if defined(HAVE_PTHREAD_MUTEXATTR_SETROBUST_NP) && defined(HAVE_PTHREAD_MUTEX_CONSISTENT_NP)
+#if defined(HAVE_PTHREAD_MUTEXATTR_SETROBUST) && defined(HAVE_PTHREAD_MUTEX_CONSISTENT)
 #define USE_ROBUST_MUTEX
 #endif // ROBUST mutex
 
@@ -277,6 +277,9 @@ public:
 	int eventWait(event_t* event, const SLONG value, const SLONG micro_seconds);
 	int eventPost(event_t* event);
 
+	// Used as memory allocation unit and mapping alignment
+	static ULONG getSystemPageSize(Firebird::CheckStatusWrapper* status);
+
 public:
 #ifdef UNIX
 	Firebird::AutoPtr<FileLock> mainLock;
@@ -294,6 +297,7 @@ public:
 #endif
 
 	ULONG	sh_mem_length_mapped;
+	ULONG	sh_mem_increment;				// Suggested growth increment
 #ifdef WIN_NT
 	HANDLE	sh_mem_handle;					// file handle
 	HANDLE	sh_mem_object;					// file mapping

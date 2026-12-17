@@ -235,6 +235,10 @@ public:
 		if (att->att_parallel_workers > 0)
 			workers = att->att_parallel_workers;
 
+		// Classic in single-user shutdown mode can't create additional worker attachments
+		if ((m_dbb->dbb_ast_flags & DBB_shutdown_single) && !(m_dbb->dbb_flags & DBB_shared))
+			workers = 1;
+
 		for (int i = 0; i < workers; i++)
 			m_items.add(FB_NEW_POOL(*m_pool) Item(this));
 
@@ -329,7 +333,9 @@ public:
 
 			if (!att)
 			{
-				Arg::Gds(isc_bad_db_handle).copyTo(status);
+				if (!status->hasData())
+					Arg::Gds(isc_bad_db_handle).copyTo(status);
+
 				return false;
 			}
 
@@ -1277,6 +1283,8 @@ void IDX_modify(thread_db* tdbb,
 	RelationPages* relPages = org_rpb->rpb_relation->getPages(tdbb);
 	WIN window(relPages->rel_pg_space_id, -1);
 
+	new_rpb->rpb_runtime_flags &= ~RPB_uk_updated;
+
 	while (BTR_next_index(tdbb, org_rpb->rpb_relation, transaction, &idx, &window))
 	{
 		IndexErrorContext context(new_rpb->rpb_relation, &idx);
@@ -1340,6 +1348,9 @@ void IDX_modify(thread_db* tdbb,
 		{
 			context.raise(tdbb, error_code, new_rpb->rpb_record);
 		}
+
+		if (idx.idx_flags & (idx_primary | idx_unique))
+			new_rpb->rpb_runtime_flags |= RPB_uk_updated;
 	}
 }
 

@@ -382,7 +382,7 @@ function(fb_add_library target type)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             target_compile_options("${target}_${BUILD}"
                 PRIVATE
-                    "/utf-8"
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>"
             )
             set_target_properties("${target}_${BUILD}"
                 PROPERTIES
@@ -469,7 +469,7 @@ function(fb_add_executable target)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             target_compile_options("${target}_${BUILD}"
                 PRIVATE
-                    "/utf-8"
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>"
             )
             set_target_properties("${target}_${BUILD}"
                 PROPERTIES

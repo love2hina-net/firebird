@@ -35,13 +35,13 @@
 #include "../common/ThreadStart.h"
 #include "../common/Auth.h"
 #include "../common/classes/objects_array.h"
+#include "../common/classes/tree.h"
 #include "../common/classes/fb_string.h"
 #include "../common/classes/ClumpletWriter.h"
 #include "../common/classes/RefMutex.h"
 #include "../common/StatusHolder.h"
 #include "../common/classes/RefCounted.h"
 #include "../common/classes/GetPlugins.h"
-#include "../common/classes/RefMutex.h"
 
 #include "firebird/Interface.h"
 
@@ -92,7 +92,6 @@ const int BLOB_LENGTH		= 16384;
 
 #include "../remote/protocol.h"
 #include "fb_blk.h"
-#include "firebird/Interface.h"
 
 // Prefetch constants
 
@@ -102,6 +101,11 @@ const ULONG MIN_ROWS_PER_BATCH = 10;
 const ULONG MAX_ROWS_PER_BATCH = 1000;
 
 const ULONG MAX_BATCH_CACHE_SIZE = 1024 * 1024; // 1 MB
+
+const ULONG	DEFAULT_BLOBS_CACHE_SIZE = 10 * 1024 * 1024;	// 10 MB
+
+const ULONG	MAX_INLINE_BLOB_SIZE = MAX_USHORT;
+const ULONG	DEFAULT_INLINE_BLOB_SIZE = MAX_USHORT;
 
 // fwd. decl.
 namespace Firebird {
@@ -180,35 +184,153 @@ private:
 public:
 	std::atomic<int> rdb_async_lock;		// Atomic to avoid >1 async calls at once
 
+	ULONG			rdb_inline_blob_size;		// default max size of blob that can be transfered inline
+	ULONG			rdb_blob_cache_size;		// limit on cached blobs size
+	ULONG			rdb_cached_blobs_size;		// actual size of cached blobs
+	ULONG			rdb_cached_blobs_count;		// actual count of cached blobs
+
 public:
 	Rdb() :
 		rdb_iface(NULL), rdb_port(0),
 		rdb_transactions(0), rdb_requests(0), rdb_events(0), rdb_sql_requests(0),
-		rdb_id(0), rdb_async_thread_id(0), rdb_async_lock(0)
+		rdb_id(0), rdb_async_thread_id(0), rdb_async_lock(0),
+		rdb_inline_blob_size(DEFAULT_INLINE_BLOB_SIZE), rdb_blob_cache_size(DEFAULT_BLOBS_CACHE_SIZE),
+		rdb_cached_blobs_size(0), rdb_cached_blobs_count(0)
 	{
 	}
 
 	static ISC_STATUS badHandle() { return isc_bad_db_handle; }
+
+	// Increment blob cache usage.
+	// Return false if blob cache have not enough space for a blob of given size.
+	bool incBlobCache(ULONG size)
+	{
+		if (rdb_cached_blobs_size + size > rdb_blob_cache_size)
+			return false;
+
+		rdb_cached_blobs_size += size;
+		rdb_cached_blobs_count++;
+		return true;
+	}
+
+	// Decrement blob cache usage.
+	void decBlobCache(ULONG size)
+	{
+		fb_assert(rdb_cached_blobs_size >= size);
+		fb_assert(rdb_cached_blobs_count > 0);
+
+		rdb_cached_blobs_size -= size;
+		rdb_cached_blobs_count--;
+	}
 };
 
+
+// forward decl
+struct Rbl;
+
+// BePlusTree based container, allow to add few blobs with same blob_id.
+class BlobsContainer
+{
+public:
+	BlobsContainer(Firebird::MemoryPool& pool) :
+		m_tree(pool)
+	{
+	}
+
+	bool add(Rbl* blob)
+	{
+		return m_tree.add(Item(blob));
+	}
+
+	bool remove(Rbl* blob)
+	{
+		const Item item(blob);
+
+		if (m_tree.isPositioned(item) || m_tree.locate(item))
+		{
+			m_tree.fastRemove();
+			return true;
+		}
+
+		return false;
+	}
+
+	void clear()
+	{
+		m_tree.clear();
+	}
+
+
+	Rbl* locate(SQUAD blob_id);
+
+	Rbl* getFirst()
+	{
+		if (m_tree.getFirst())
+			return m_tree.current().m_blob;
+
+		return nullptr;
+	}
+
+	Rbl* getNext()
+	{
+		if (m_tree.getNext())
+			return m_tree.current().m_blob;
+
+		return nullptr;
+	}
+
+private:
+
+	struct Item
+	{
+		Item()
+		  : m_id(NULL_BLOB), m_blob(nullptr)
+		{
+		}
+
+		explicit Item(SQUAD blob_id)
+			: m_id(blob_id), m_blob(nullptr)
+		{
+		}
+
+		explicit Item(Rbl* blob);
+
+		bool operator==(const Item& other) const
+		{
+			return m_id == other.m_id && m_blob == other.m_blob;
+		}
+
+		bool operator>(const Item& other) const
+		{
+			return (m_id > other.m_id) || (m_id == other.m_id && m_blob > other.m_blob);
+		}
+
+		SQUAD m_id;
+		Rbl* m_blob;
+	};
+
+	Firebird::BePlusTree<Item> m_tree;
+};
 
 struct Rtr : public Firebird::GlobalStorage, public TypedHandle<rem_type_rtr>
 {
 	Rdb*			rtr_rdb;
 	Rtr*			rtr_next;
-	struct Rbl*		rtr_blobs;
+	BlobsContainer	rtr_blobs;
 	ServTransaction	rtr_iface;
 	USHORT			rtr_id;
 	bool			rtr_limbo;
 
 	Firebird::Array<Rsr*> rtr_cursors;
 	Rtr**			rtr_self;
+	Rbl*			rtr_inline_blob;
 
 public:
 	Rtr() :
-		rtr_rdb(0), rtr_next(0), rtr_blobs(0),
+		rtr_rdb(0), rtr_next(0), rtr_blobs(getPool()),
 		rtr_iface(NULL), rtr_id(0), rtr_limbo(0),
-		rtr_cursors(getPool()), rtr_self(NULL)
+		rtr_cursors(getPool()), rtr_self(NULL),
+		rtr_inline_blob(NULL)
 	{ }
 
 	~Rtr()
@@ -218,18 +340,48 @@ public:
 	}
 
 	static ISC_STATUS badHandle() { return isc_bad_trans_handle; }
+
+	Rbl* createInlineBlob();
+	void setupInlineBlob(P_INLINE_BLOB* p_blob);
 };
 
 
+struct RBlobInfo
+{
+	bool	valid;
+	UCHAR	blob_type;
+	ULONG	num_segments;
+	ULONG	max_segment;
+	ULONG	total_length;
+
+	RBlobInfo()
+	{
+		memset(this, 0, sizeof(*this));
+	}
+
+	// parse into response into m_info, assume buffer contains all known info items
+	void parseInfo(unsigned int bufferLength, const unsigned char* buffer);
+
+	// returns false if there is no valid local info or if unknown item encountered
+	bool getLocalInfo(unsigned int itemsLength, const unsigned char* items,
+		unsigned int bufferLength, unsigned char* buffer);
+};
+
+// Used in XDR
+class RemBlobBuffer : public Firebird::Array<UCHAR>
+{
+	using Firebird::Array<UCHAR>::Array;
+};
+
 struct Rbl : public Firebird::GlobalStorage, public TypedHandle<rem_type_rbl>
 {
-	Firebird::HalfStaticArray<UCHAR, BLOB_LENGTH> rbl_data;
+	RemBlobBuffer	rbl_data;
 	Rdb*		rbl_rdb;
 	Rtr*		rbl_rtr;
-	Rbl*		rbl_next;
 	UCHAR*		rbl_buffer;
 	UCHAR*		rbl_ptr;
 	ServBlob	rbl_iface;
+	SQUAD		rbl_blob_id;
 	SLONG		rbl_offset;			// Apparent (to user) offset in blob
 	USHORT		rbl_id;
 	USHORT		rbl_flags;
@@ -239,22 +391,25 @@ struct Rbl : public Firebird::GlobalStorage, public TypedHandle<rem_type_rbl>
 	USHORT		rbl_source_interp;	// source interp (for writing)
 	USHORT		rbl_target_interp;	// destination interp (for reading)
 	Rbl**		rbl_self;
+	RBlobInfo	rbl_info;
 
 public:
 	// Values for rbl_flags
 	enum {
-		EOF_SET = 1,
-		SEGMENT = 2,
-		EOF_PENDING = 4,
-		CREATE = 8
+		EOF_SET = 0x01,
+		SEGMENT = 0x02,
+		EOF_PENDING = 0x04,
+		CREATE = 0x08,
+		CACHED = 0x10,			// Blob is fully cached
+		USED = 0x20,			// Cached blob is in use by application
 	};
 
 public:
-	Rbl() :
-		rbl_data(getPool()), rbl_rdb(0), rbl_rtr(0), rbl_next(0),
-		rbl_buffer(rbl_data.getBuffer(BLOB_LENGTH)), rbl_ptr(rbl_buffer), rbl_iface(NULL),
-		rbl_offset(0), rbl_id(0), rbl_flags(0),
-		rbl_buffer_length(BLOB_LENGTH), rbl_length(0), rbl_fragment_length(0),
+	Rbl(unsigned int initialSize) :
+		rbl_data(getPool()), rbl_rdb(0), rbl_rtr(0),
+		rbl_buffer(rbl_data.getBuffer(initialSize)), rbl_ptr(rbl_buffer), rbl_iface(NULL),
+		rbl_blob_id(NULL_BLOB), rbl_offset(0), rbl_id(0), rbl_flags(0),
+		rbl_buffer_length(initialSize), rbl_length(0), rbl_fragment_length(0),
 		rbl_source_interp(0), rbl_target_interp(0), rbl_self(NULL)
 	{ }
 
@@ -268,7 +423,29 @@ public:
 	}
 
 	static ISC_STATUS badHandle() { return isc_bad_segstr_handle; }
+
+	bool isCached() const { return rbl_flags & CACHED; }
+	unsigned getCachedSize() const { return sizeof(Rbl) + rbl_data.getCapacity(); }
 };
+
+
+inline Rbl* BlobsContainer::locate(SQUAD blob_id)
+{
+	Rbl* blob = nullptr;
+	if (m_tree.locate(Firebird::LocType::locGreat, Item(blob_id)))
+	{
+		blob = m_tree.current().m_blob;
+		if (blob->rbl_blob_id == blob_id)
+			return blob;
+	}
+
+	return nullptr;
+}
+
+inline BlobsContainer::Item::Item(Rbl* blob)
+	: m_id(blob->rbl_blob_id), m_blob(blob)
+{
+}
 
 
 struct Rvnt : public Firebird::GlobalStorage, public TypedHandle<rem_type_rev>
@@ -308,19 +485,28 @@ struct rem_str : public pool_alloc_rpt<SCHAR>
 
 #include "../common/dsc.h"
 
+// Note, currently the only routine that created and changed rem_fmt is
+// parse_format() in parse.cpp
 
 struct rem_fmt : public Firebird::GlobalStorage
 {
 	ULONG		fmt_length;
 	ULONG		fmt_net_length;
 	Firebird::Array<dsc> fmt_desc;
+	Firebird::HalfStaticArray<unsigned short, 4> fmt_blob_idx;		// indices of blob's in fmt_desc
 
 public:
 	explicit rem_fmt(FB_SIZE_T rpt) :
 		fmt_length(0), fmt_net_length(0),
-		fmt_desc(getPool(), rpt)
+		fmt_desc(getPool(), rpt),
+		fmt_blob_idx(getPool())
 	{
 		fmt_desc.grow(rpt);
+	}
+
+	bool haveBlobs() const
+	{
+		return fmt_blob_idx.hasData();
 	}
 };
 
@@ -500,6 +686,7 @@ struct Rsr : public Firebird::GlobalStorage, public TypedHandle<rem_type_rsr>
 
 	P_FETCH			rsr_fetch_operation;	// Last performed fetch operation
 	SLONG			rsr_fetch_position;		// and position
+	unsigned int	rsr_inline_blob_size;	// max size of blob that can be transfered inline
 
 	struct BatchStream
 	{
@@ -553,7 +740,8 @@ public:
 		rsr_id(0), rsr_fmt_length(0),
 		rsr_rows_pending(0), rsr_msgs_waiting(0), rsr_reorder_level(0), rsr_batch_count(0),
 		rsr_cursor_name(getPool()), rsr_delayed_format(false), rsr_timeout(0), rsr_self(NULL),
-		rsr_fetch_operation(fetch_next), rsr_fetch_position(0)
+		rsr_batch_size(0), rsr_batch_flags(0), rsr_batch_ics(NULL),
+		rsr_fetch_operation(fetch_next), rsr_fetch_position(0), rsr_inline_blob_size(0)
 	{ }
 
 	~Rsr()
@@ -584,6 +772,12 @@ public:
 	void checkIface(ISC_STATUS code = isc_unprepared_stmt);
 	void checkCursor();
 	void checkBatch();
+
+	// return true if select format have blobs
+	bool haveBlobs() const
+	{
+		return rsr_select_format && rsr_select_format->haveBlobs();
+	}
 
 	SLONG getCursorAdjustment() const
 	{
@@ -721,7 +915,9 @@ class InternalCryptKey final :
 {
 public:
 	InternalCryptKey()
-		: keyName(getPool())
+		: encrypt(getPool()),
+		  decrypt(getPool()),
+		  keyName(getPool())
 	{ }
 
 	// ICryptKey implementation
@@ -734,8 +930,8 @@ public:
 	class Key : public Firebird::UCharBuffer
 	{
 	public:
-		Key()
-			: Firebird::UCharBuffer(getPool())
+		Key(MemoryPool& pool)
+			: Firebird::UCharBuffer(pool)
 		{ }
 
 		void set(unsigned keyLength, const void* key)
@@ -870,6 +1066,8 @@ private:
 
 		// Firebird::ICryptKeyCallback implementation
 		unsigned callback(unsigned dataLength, const void* data, unsigned bufferLength, void* buffer);
+		int getHashLength(Firebird::CheckStatusWrapper* status);
+		void getHashData(Firebird::CheckStatusWrapper* status, void* hash);
 
 	private:
 		Firebird::GetPlugins<Firebird::IKeyHolderPlugin> pluginItr;
@@ -1071,8 +1269,7 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
 	Rdb*			port_context;
-	Thread::Handle	port_events_thread;	// handle of thread, handling incoming events
-	Thread			port_events_threadId;
+	Thread			port_events_thread;	// thread handling incoming events
 	RemotePortGuard* port_thread_guard;	// will close port_events_thread in safe way
 #ifdef WIN_NT
 	HANDLE			port_pipe;			// port pipe handle
@@ -1122,10 +1319,100 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 
 	UCharArrayAutoPtr	port_buffer;
 
+
+	enum io_direction_t {
+		NONE,
+		SEND,
+		RECEIVE
+	};
+
+private:
+	// packets over physical connection
 	FB_UINT64 port_snd_packets;
 	FB_UINT64 port_rcv_packets;
+	// protocol packets
+	FB_UINT64 port_out_packets;
+	FB_UINT64 port_in_packets;
+	// bytes over physical connection
 	FB_UINT64 port_snd_bytes;
 	FB_UINT64 port_rcv_bytes;
+	// bytes before/after compression
+	FB_UINT64 port_out_bytes;
+	FB_UINT64 port_in_bytes;
+	FB_UINT64 port_roundtrips;				// number of changes of IO direction from SEND to RECEIVE
+	io_direction_t port_io_direction;		// last direction of IO
+
+public:
+	void bumpPhysStats(io_direction_t direction, ULONG count)
+	{
+		fb_assert(direction != NONE);
+
+		if (direction == SEND)
+		{
+			port_snd_packets++;
+			port_snd_bytes += count;
+		}
+		else
+		{
+			port_rcv_packets++;
+			port_rcv_bytes += count;
+		}
+
+		if (direction != port_io_direction)
+		{
+			if (port_io_direction != NONE && direction == RECEIVE)
+				port_roundtrips++;
+			port_io_direction = direction;
+		}
+	}
+
+	void bumpLogBytes(io_direction_t direction, ULONG count)
+	{
+		fb_assert(direction != NONE);
+
+		if (direction == SEND)
+			port_out_bytes += count;
+		else
+			port_in_bytes += count;
+	}
+
+	void bumpLogPackets(io_direction_t direction)
+	{
+		fb_assert(direction != NONE);
+
+		if (direction == SEND)
+			port_out_packets++;
+		else
+			port_in_packets++;
+	}
+
+	FB_UINT64 getStatItem(UCHAR infoItem) const
+	{
+		switch (infoItem)
+		{
+		case fb_info_wire_snd_packets:
+			return port_snd_packets;
+		case fb_info_wire_rcv_packets:
+			return port_rcv_packets;
+		case fb_info_wire_out_packets:
+			return port_out_packets;
+		case fb_info_wire_in_packets:
+			return port_in_packets;
+		case fb_info_wire_snd_bytes:
+			return port_snd_bytes;
+		case fb_info_wire_rcv_bytes:
+			return port_rcv_bytes;
+		case fb_info_wire_out_bytes:
+			return port_out_bytes;
+		case fb_info_wire_in_bytes:
+			return port_in_bytes;
+		case fb_info_wire_roundtrips:
+			return port_roundtrips;
+		default:
+			return 0;
+		}
+	}
+
 
 #ifdef WIRE_COMPRESS_SUPPORT
 	z_stream port_send_stream, port_recv_stream;
@@ -1142,11 +1429,11 @@ public:
 		port_send_partial(0), port_connect(0), port_request(0), port_select_multi(0),
 		port_type(t), port_state(PENDING), port_clients(0), port_next(0),
 		port_parent(0), port_async(0), port_async_receive(0),
-		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size(rpt / 2),
+		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size((USHORT)(rpt / 2)),
 		port_flags(0), port_partial_data(false), port_z_data(false),
 		port_connect_timeout(0), port_dummy_packet_interval(0),
 		port_dummy_timeout(0), port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
-		port_events_thread(0), port_thread_guard(0),
+		port_thread_guard(0),
 #ifdef WIN_NT
 		port_pipe(INVALID_HANDLE_VALUE), port_event(INVALID_HANDLE_VALUE),
 #endif
@@ -1165,7 +1452,9 @@ public:
 		port_known_server_keys(getPool()), port_crypt_plugin(NULL),
 		port_client_crypt_callback(NULL), port_server_crypt_callback(NULL), port_crypt_name(getPool()),
 		port_replicator(NULL), port_buffer(FB_NEW_POOL(getPool()) UCHAR[rpt]),
-		port_snd_packets(0), port_rcv_packets(0), port_snd_bytes(0), port_rcv_bytes(0)
+		port_snd_packets(0), port_rcv_packets(0), port_out_packets(0), port_in_packets(0),
+		port_snd_bytes(0), port_rcv_bytes(0), port_out_bytes(0), port_in_bytes(0),
+		port_roundtrips(0), port_io_direction(NONE)
 	{
 		addRef();
 		memset(&port_linger, 0, sizeof port_linger);
@@ -1406,6 +1695,11 @@ public:
 
 private:
 	bool tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptKey);
+
+	void sendInlineBlobs(PACKET*, Rtr* rtr, UCHAR* message, const rem_fmt* format, ULONG maxSize);
+
+	// return false if any error retrieving blob happens
+	bool sendInlineBlob(PACKET*, Rtr* rtr, SQUAD blobId, ULONG maxSize);
 };
 
 
@@ -1425,7 +1719,7 @@ private:
 		{
 			if (waitFlag)
 			{
-				Thread::waitForCompletion(waitHandle);
+				thread.waitForCompletion();
 
 				fb_assert(asyncPort);
 
@@ -1437,7 +1731,7 @@ private:
 		}
 
 		rem_port* asyncPort;
-		Thread::Handle waitHandle;
+		Thread thread;
 		bool waitFlag;
 	};
 
@@ -1450,9 +1744,9 @@ public:
 			wThr.asyncPort->port_thread_guard = this;
 	}
 
-	void setWait(Thread::Handle& handle)
+	void setWait(Thread&& handle)
 	{
-		wThr.waitHandle = handle;
+		wThr.thread = std::move(handle);
 		wThr.waitFlag = true;
 		fb_assert(wThr.asyncPort);
 		wThr.asyncPort->port_thread_guard = nullptr;

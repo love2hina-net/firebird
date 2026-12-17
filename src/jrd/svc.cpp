@@ -516,7 +516,7 @@ void Service::putBytes(const UCHAR* bytes, FB_SIZE_T len)
 
 void Service::setServiceStatus(const ISC_STATUS* status_vector)
 {
-	if (checkForShutdown())
+	if (checkForShutdown() || checkForFailedStart())
 	{
 		return;
 	}
@@ -529,7 +529,7 @@ void Service::setServiceStatus(const ISC_STATUS* status_vector)
 void Service::setServiceStatus(const USHORT facility, const USHORT errcode,
 	const MsgFormat::SafeArg& args)
 {
-	if (checkForShutdown())
+	if (checkForShutdown() || checkForFailedStart())
 	{
 		return;
 	}
@@ -703,7 +703,7 @@ Service::Service(const TEXT* service_name, USHORT spb_length, const UCHAR* spb_d
 	svc_remote_pid(0), svc_trace_manager(NULL), svc_crypt_callback(crypt_callback),
 	svc_existence(FB_NEW_POOL(*getDefaultMemoryPool()) SvcMutex(this)),
 	svc_stdin_size_requested(0), svc_stdin_buffer(NULL), svc_stdin_size_preload(0),
-	svc_stdin_preload_requested(0), svc_stdin_user_size(0), svc_thread(0)
+	svc_stdin_preload_requested(0), svc_stdin_user_size(0)
 #ifdef DEV_BUILD
 	, svc_debug(false)
 #endif
@@ -973,6 +973,22 @@ bool Service::checkForShutdown()
 	return false;
 }
 
+
+bool Service::checkForFailedStart()
+{
+	if ((svc_flags & SVC_evnt_fired) == 0)
+	{
+		// Service has not been started but we have got an error
+		svc_flags |= SVC_failed_start;
+	}
+	else if ((svc_flags & SVC_failed_start) != 0)
+	{
+		// Service has started with an error but we are trying to write one more error
+		return true;
+	}
+
+	return false;
+}
 
 void Service::cancel(thread_db* /*tdbb*/)
 {
@@ -1930,12 +1946,13 @@ THREAD_ENTRY_DECLARE Service::run(THREAD_ENTRY_PARAM arg)
 		RefPtr<SvcMutex> ref(svc->svc_existence);
 		exit_code = svc->svc_service_run->serv_thd(svc);
 
-		Thread::Handle thrHandle = svc->svc_thread;
+		Thread svcThread(std::move(svc->svc_thread));
+
 		svc->started();
 		svc->unblockQueryGet();
 		svc->finish(SVC_finished);
 
-		threadCollect->ending(thrHandle);
+		threadCollect->ending(std::move(svcThread));
 	}
 	catch (const Exception& ex)
 	{
